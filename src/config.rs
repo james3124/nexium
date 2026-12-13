@@ -24,6 +24,12 @@ pub struct Config {
     pub viewport_height: u32,
     pub data_dir: PathBuf,
     pub storage_enabled: bool,
+    /// Maximum total size of Web Storage (`localStorage` / `sessionStorage`)
+    /// entries, measured per storage area as the sum of key and value sizes
+    /// (see `storage_set_item`). Writes that would exceed the quota throw
+    /// `QuotaExceededError` and leave storage unchanged. `0` disables
+    /// enforcement (unlimited).
+    pub storage_quota_bytes: usize,
     pub cookies_enabled: bool,
     pub cache_enabled: bool,
     pub cache_max_entries: usize,
@@ -32,6 +38,16 @@ pub struct Config {
     pub block_private_networks: bool,
     pub javascript_enabled: bool,
     pub javascript_max_runtime_ms: u64,
+    /// JavaScript engine selection: `"boa"` (default) or `"v8"` (requires
+    /// the `v8` Cargo feature; Phase 0/1 in `docs/V8_CDP_PLAN.md`).
+    /// Unknown values fall back to Boa at the engine boundary, and
+    /// selecting `"v8"` without the feature also falls back to Boa in
+    /// this phase.
+    pub javascript_engine: String,
+    /// Per-isolate JavaScript heap limit in MiB for the V8 backend.
+    /// `0` means the V8 default (no Nexium-imposed limit). Ignored by
+    /// the Boa backend.
+    pub javascript_heap_limit_mb: usize,
     /// HTTP proxy URL, e.g. `http://127.0.0.1:8080` (CONNECT tunneling).
     pub proxy: Option<String>,
     /// Path to a PAC (proxy auto-config) file. Its routing decisions take
@@ -132,6 +148,7 @@ impl Default for Config {
             viewport_height: 720,
             data_dir: PathBuf::from("nexium-data"),
             storage_enabled: true,
+            storage_quota_bytes: 5 * 1024 * 1024,
             cookies_enabled: true,
             cache_enabled: true,
             cache_max_entries: 128,
@@ -139,6 +156,8 @@ impl Default for Config {
             block_private_networks: false,
             javascript_enabled: true,
             javascript_max_runtime_ms: 2000,
+            javascript_engine: "boa".to_owned(),
+            javascript_heap_limit_mb: 0,
             proxy: None,
             pac_file: None,
             no_proxy: Vec::new(),

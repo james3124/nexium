@@ -20,11 +20,14 @@ use crate::engine::javascript::{
 };
 use crate::interaction::{
     AccessibilityNode, DomSnapshot, ElementInfo, ExtractedPage, InputResult, MouseButton,
-    PageSession, extract_page,
+    Navigation, PageSession, PageSessionState, PendingDownload, extract_page,
 };
 use crate::networking::{HttpClient, Request, parse_url};
 use crate::rendering::{RenderOptions, RenderedPage, render_page};
-use crate::storage::{HistoryEntry, Profile, read_locked, write_atomic};
+use crate::storage::profiles::{
+    download_filename_from_url, now_ms, percent_decode, sanitize_download_filename, upsert_bookmark,
+};
+use crate::storage::{Bookmark, DownloadEntry, HistoryEntry, Profile, read_locked, write_atomic};
 use crate::utils::{NxError, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -40,6 +43,11 @@ pub struct Tab {
     pub title: Option<String>,
     pub scroll_x: f32,
     pub scroll_y: f32,
+    /// Interaction state (hover/focus/selection/pending navigation)
+    /// captured from the last `PageSession` for this tab and restored
+    /// into the next one. In-memory only; not part of the on-disk
+    /// `SessionTab` format.
+    pub interaction_state: Option<PageSessionState>,
 }
 
 impl Tab {
@@ -53,6 +61,7 @@ impl Tab {
             title: None,
             scroll_x: 0.0,
             scroll_y: 0.0,
+            interaction_state: None,
         }
     }
 
@@ -97,6 +106,18 @@ pub struct Browser {
     tabs: Vec<Tab>,
     active: usize,
     next_tab_id: u64,
+    /// Bookmarks for a non-profile browser (in-memory only, lost on drop).
+    /// Profile-backed browsers persist instead and leave this empty.
+    memory_bookmarks: Vec<Bookmark>,
+    /// Download queue for a non-profile browser (metadata only; the bytes
+    /// are kept alongside in `memory_download_bytes`, lost on drop).
+    memory_downloads: Vec<DownloadEntry>,
+    /// Downloaded bytes for a non-profile browser, keyed by entry ID.
+    memory_download_bytes: HashMap<String, Vec<u8>>,
+    /// `<a download>` activation recorded by the most recent click,
+    /// awaiting conversion into a download when its navigation is
+    /// followed via [`Self::navigate_navigation`].
+    pending_download: Option<PendingDownload>,
 }
 
 impl Browser {
@@ -109,6 +130,10 @@ impl Browser {
             tabs: Vec::new(),
             active: 0,
             next_tab_id: 1,
+            memory_bookmarks: Vec::new(),
+            memory_downloads: Vec::new(),
+            memory_download_bytes: HashMap::new(),
+            pending_download: None,
         }
     }
 
@@ -132,6 +157,10 @@ impl Browser {
             tabs: Vec::new(),
             active: 0,
             next_tab_id: 1,
+            memory_bookmarks: Vec::new(),
+            memory_downloads: Vec::new(),
+            memory_download_bytes: HashMap::new(),
+            pending_download: None,
         })
     }
 
@@ -168,6 +197,183 @@ impl Browser {
             .as_ref()
             .and_then(|profile| profile.history().ok())
             .unwrap_or_default()
+    }
+
+    /// All bookmarks: persisted ones for a profile browser, or the
+    /// in-memory list for a non-profile browser. A missing/corrupt
+    /// profile file yields an empty list (never panics).
+    pub fn bookmarks(&self) -> Vec<Bookmark> {
+        match &self.profile {
+            Some(profile) => profile.bookmarks(),
+            None => self.memory_bookmarks.clone(),
+        }
+    }
+
+    /// Add a bookmark, or update the existing entry for `url` in place
+    /// (title/tags replaced; original `created_ms` and position kept).
+    /// Persists to the profile when one is active; otherwise keeps the
+    /// entry in memory only. Returns the stored (or updated) bookmark.
+    pub fn add_bookmark(
+        &mut self,
+        url: &str,
+        title: Option<&str>,
+        tags: &[String],
+    ) -> Result<Bookmark> {
+        match &self.profile {
+            Some(profile) => profile.add_bookmark(url, title, tags),
+            None => Ok(upsert_bookmark(
+                &mut self.memory_bookmarks,
+                url,
+                title,
+                tags,
+            )),
+        }
+    }
+
+    /// Remove the bookmark for `url`. Returns `true` when an entry was
+    /// removed (and, for a profile browser, successfully persisted).
+    pub fn remove_bookmark(&mut self, url: &str) -> bool {
+        match &self.profile {
+            Some(profile) => profile.remove_bookmark(url),
+            None => {
+                let original_len = self.memory_bookmarks.len();
+                self.memory_bookmarks.retain(|bookmark| bookmark.url != url);
+                self.memory_bookmarks.len() != original_len
+            }
+        }
+    }
+
+    /// All download entries: the persisted queue for a profile browser,
+    /// or the in-memory list for a non-profile browser. A missing/corrupt
+    /// profile file yields an empty list (never panics).
+    pub fn downloads(&self) -> Vec<DownloadEntry> {
+        match &self.profile {
+            Some(profile) => profile.downloads(),
+            None => self.memory_downloads.clone(),
+        }
+    }
+
+    /// Download `url` through the browser's HTTP client and record it in
+    /// the queue. Requires a 2xx response (an error is returned and no
+    /// entry recorded otherwise).
+    ///
+    /// Filename resolution: an explicit `filename` wins, then the
+    /// response's `Content-Disposition` filename, then the final URL's
+    /// last path segment, then `"download"`. Every candidate is sanitized
+    /// to a single safe path component (no traversal, no absolute paths).
+    ///
+    /// Profile browsers write the bytes under the profile's `downloads/`
+    /// directory (suffixed `-1`, `-2`, ... on collisions) and persist the
+    /// entry; non-profile browsers keep metadata plus bytes in memory
+    /// (see [`Self::download_bytes`]). The returned entry has
+    /// `state == "complete"`.
+    pub async fn download_url(
+        &mut self,
+        url: &str,
+        filename: Option<&str>,
+    ) -> Result<DownloadEntry> {
+        static DOWNLOAD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let parsed = parse_url(url)?;
+        let response = self.client.fetch(Request::get(parsed)).await?;
+        if !response.status.is_success() {
+            return Err(NxError::Browser(format!(
+                "download failed: HTTP {} for {}",
+                response.status, response.url
+            )));
+        }
+        let final_url = response.url.to_string();
+        let resolved = filename
+            .map(str::trim)
+            .filter(|candidate| !candidate.is_empty())
+            .and_then(sanitize_download_filename)
+            .or_else(|| {
+                response
+                    .header("content-disposition")
+                    .and_then(content_disposition_filename)
+                    .and_then(|name| sanitize_download_filename(&name))
+            })
+            .or_else(|| download_filename_from_url(&final_url))
+            .unwrap_or_else(|| "download".to_owned());
+        let created_ms = now_ms();
+        let sequence = DOWNLOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let entry = DownloadEntry {
+            id: format!("dl-{created_ms}-{sequence}"),
+            url: final_url,
+            filename: resolved,
+            bytes: response.body.len() as u64,
+            state: "complete".to_owned(),
+            created_ms,
+            path: None,
+        };
+        match &self.profile {
+            Some(profile) => {
+                let dir = profile.downloads_dir();
+                let mut filename = entry.filename.clone();
+                let mut suffix = 1u32;
+                // `downloads.json` is the queue file itself; never hand
+                // that name (or an existing file) to a download.
+                while filename == "downloads.json" || dir.join(&filename).exists() {
+                    filename = suffixed_filename(&entry.filename, suffix);
+                    suffix += 1;
+                }
+                let mut stored = entry.clone();
+                stored.filename = filename.clone();
+                stored.path = Some(format!("downloads/{filename}"));
+                write_atomic(&dir.join(&filename), &response.body)?;
+                profile.add_download(stored)
+            }
+            None => {
+                let id = entry.id.clone();
+                self.memory_download_bytes
+                    .insert(id, response.body.to_vec());
+                self.memory_downloads.push(entry.clone());
+                if self.memory_downloads.len() > crate::storage::MAX_DOWNLOADS {
+                    let excess = self.memory_downloads.len() - crate::storage::MAX_DOWNLOADS;
+                    let dropped: Vec<DownloadEntry> =
+                        self.memory_downloads.drain(0..excess).collect();
+                    for dropped_entry in &dropped {
+                        self.memory_download_bytes.remove(&dropped_entry.id);
+                    }
+                }
+                Ok(entry)
+            }
+        }
+    }
+
+    /// Bytes recorded for the non-profile in-memory entry `id`
+    /// (`Some` only between download and remove/clear). Profile entries
+    /// live in files under the profile's `downloads/` directory instead.
+    pub fn download_bytes(&self, id: &str) -> Option<&[u8]> {
+        self.memory_download_bytes.get(id).map(Vec::as_slice)
+    }
+
+    /// Remove the download entry `id`. Returns `true` when an entry was
+    /// removed (and, for a profile browser, successfully persisted);
+    /// the downloaded file/bytes are dropped best-effort.
+    pub fn remove_download(&mut self, id: &str) -> bool {
+        match &self.profile {
+            Some(profile) => profile.remove_download(id),
+            None => {
+                let original_len = self.memory_downloads.len();
+                self.memory_downloads.retain(|entry| entry.id != id);
+                self.memory_download_bytes.remove(id);
+                self.memory_downloads.len() != original_len
+            }
+        }
+    }
+
+    /// Clear the whole download queue. For a profile browser this
+    /// persists an empty queue and deletes the recorded files
+    /// best-effort; otherwise the in-memory metadata and bytes go away.
+    pub fn clear_downloads(&mut self) -> Result<()> {
+        match &self.profile {
+            Some(profile) => profile.clear_downloads(),
+            None => {
+                self.memory_downloads.clear();
+                self.memory_download_bytes.clear();
+                Ok(())
+            }
+        }
     }
 
     pub fn viewport(&self) -> Viewport {
@@ -301,7 +507,15 @@ impl Browser {
         y: f32,
         button: MouseButton,
     ) -> Result<InputResult> {
-        self.with_page_session(|session| session.click_with_button(x, y, button))
+        let (result, pending) = self.with_page_session(|session| {
+            let result = session.click_with_button(x, y, button);
+            let pending = session.take_pending_download();
+            (result, pending)
+        })?;
+        // Always replace (not just on `Some`): a non-download click
+        // supersedes any download intent recorded by an earlier click.
+        self.pending_download = pending;
+        Ok(result)
     }
 
     /// Click and return any navigation the click requested (links, submit
@@ -312,11 +526,31 @@ impl Browser {
         y: f32,
         button: MouseButton,
     ) -> Result<(InputResult, Option<crate::interaction::Navigation>)> {
-        self.with_page_session(|session| {
+        let (result, navigation, pending) = self.with_page_session(|session| {
             let result = session.click_with_button(x, y, button);
             let navigation = session.take_navigation();
-            (result, navigation)
-        })
+            let pending = session.take_pending_download();
+            (result, navigation, pending)
+        })?;
+        // Record any `<a download>` intent alongside the navigation so
+        // `navigate_navigation` can convert it into a download instead
+        // of following it. The navigation itself is still returned,
+        // preserving the existing caller contract. Always replace
+        // (not just on `Some`): a non-download click supersedes any
+        // download intent recorded by an earlier click.
+        self.pending_download = pending;
+        Ok((result, navigation))
+    }
+
+    /// Pending navigation recorded for the active tab (e.g. by a link
+    /// click or an Enter form submission in an earlier call), if any.
+    /// Peeks at the state stored on the tab without consuming it or
+    /// recreating a page session.
+    pub fn pending_navigation(&mut self) -> Option<Navigation> {
+        self.tabs
+            .get(self.active)
+            .and_then(|tab| tab.interaction_state.as_ref())
+            .and_then(|state| state.pending_navigation.clone())
     }
 
     pub fn double_click(&mut self, x: f32, y: f32) -> Result<InputResult> {
@@ -358,7 +592,7 @@ impl Browser {
     fn with_page_session<R>(&mut self, action: impl FnOnce(&mut PageSession) -> R) -> Result<R> {
         let index = self.active;
         let viewport = self.viewport();
-        let (page, scroll_x, scroll_y) = {
+        let (page, scroll_x, scroll_y, interaction_state) = {
             let tab = self
                 .tabs
                 .get(index)
@@ -367,12 +601,21 @@ impl Browser {
                 .page
                 .clone()
                 .ok_or_else(|| NxError::Browser("active tab has no page".to_owned()))?;
-            (page, tab.scroll_x, tab.scroll_y)
+            (
+                page,
+                tab.scroll_x,
+                tab.scroll_y,
+                tab.interaction_state.clone(),
+            )
         };
         let mut session = PageSession::new(page, viewport);
         session.scroll_to(scroll_x, scroll_y);
+        if let Some(state) = interaction_state {
+            session.restore_state(state);
+        }
         let result = action(&mut session);
         let (scroll_x, scroll_y) = session.scroll();
+        let interaction_state = session.capture_state();
         let session_storage = session.session_storage().clone();
         let local_storage = session.local_storage().clone();
         let origin = session.page().url.origin().ascii_serialization();
@@ -385,11 +628,16 @@ impl Browser {
             tab.session_storage = session_storage;
             tab.title = title;
             tab.page = Some(page);
+            tab.interaction_state = Some(interaction_state);
         }
         if let Some(profile) = &self.profile {
             let _ = profile.save_local_storage(&origin, &local_storage);
             let _ = profile.save_cookies(&self.client.cookie_records());
         }
+        // Crash recovery (v1): rewrite the whole snapshot alongside the
+        // local-storage save so session-storage mutations made by the
+        // action (e.g. `evaluate`/`click`) survive without `Drop`.
+        self.autosave_profile_session();
         Ok(result)
     }
 
@@ -408,6 +656,7 @@ impl Browser {
             local_storage,
             session_storage,
             indexeddb_dir,
+            storage_quota_bytes: self.config.storage_quota_bytes,
         }
     }
 
@@ -442,6 +691,9 @@ impl Browser {
         page.set_script_session(session.map(Arc::new));
         tab.session_storage = result.session_storage;
 
+        // Session-snapshot autosave is deferred to callers, which invoke
+        // it after this detached tab is finalised and reinserted into
+        // `self.tabs` (saving here would serialise a stale/empty list).
         if let Some(profile) = &self.profile {
             profile.save_local_storage(&origin, &result.local_storage)?;
             profile.save_cookies(&self.client.cookie_records())?;
@@ -490,6 +742,7 @@ impl Browser {
         tab.page = Some(page);
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
+        self.autosave_profile_session();
         Ok(id)
     }
 
@@ -504,6 +757,7 @@ impl Browser {
         }
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
+        self.autosave_profile_session();
         Ok(id)
     }
 
@@ -551,10 +805,27 @@ impl Browser {
     }
 
     /// Follow a click-generated navigation (link GET or form GET/POST).
+    /// A navigation that came from an `<a download>` activation (recorded
+    /// by the preceding click) is converted into a download instead:
+    /// the current page is returned unchanged and a queue entry is
+    /// recorded (see [`Self::download_url`]).
     pub async fn navigate_navigation(
         &mut self,
         navigation: crate::interaction::Navigation,
     ) -> Result<Page> {
+        let is_anchor_download = navigation.method == "GET"
+            && self
+                .pending_download
+                .as_ref()
+                .is_some_and(|pending| pending.url == navigation.url);
+        if is_anchor_download {
+            let pending = self.pending_download.take().expect("checked above");
+            self.download_url(&pending.url, pending.filename.as_deref())
+                .await?;
+            return self.active_page().cloned().ok_or_else(|| {
+                NxError::Browser("download completed but active tab has no page".to_owned())
+            });
+        }
         let url = parse_url(&navigation.url)?;
         let request =
             Page::navigation_request(url, &navigation.method, navigation.body.as_deref())?;
@@ -562,6 +833,8 @@ impl Browser {
     }
 
     async fn navigate_request(&mut self, request: Request) -> Result<Page> {
+        // An explicit navigation supersedes any recorded anchor download.
+        self.pending_download = None;
         if self.tabs.is_empty() {
             return Err(NxError::Browser("no active tab".to_owned()));
         }
@@ -580,7 +853,9 @@ impl Browser {
         tab.history_index = tab.history.len() - 1;
         tab.title = page.title();
         tab.page = Some(page.clone());
+        tab.interaction_state = None;
         self.tabs.insert(index, tab);
+        self.autosave_profile_session();
         Ok(page)
     }
 
@@ -602,7 +877,9 @@ impl Browser {
             Ok(page) => {
                 tab.title = page.title();
                 tab.page = Some(page.clone());
+                tab.interaction_state = None;
                 self.tabs.insert(index, tab);
+                self.autosave_profile_session();
                 Ok(Some(page))
             }
             Err(error) => {
@@ -631,7 +908,9 @@ impl Browser {
             Ok(page) => {
                 tab.title = page.title();
                 tab.page = Some(page.clone());
+                tab.interaction_state = None;
                 self.tabs.insert(index, tab);
+                self.autosave_profile_session();
                 Ok(Some(page))
             }
             Err(error) => {
@@ -657,7 +936,9 @@ impl Browser {
             Ok(page) => {
                 tab.title = page.title();
                 tab.page = Some(page.clone());
+                tab.interaction_state = None;
                 self.tabs.insert(index, tab);
+                self.autosave_profile_session();
                 Ok(page)
             }
             Err(error) => {
@@ -699,6 +980,18 @@ impl Browser {
         self.save_session(&profile.session_path())
     }
 
+    /// Best-effort crash-recovery autosave of the whole profile session
+    /// snapshot. No-op without a profile or with no tabs (mirroring
+    /// `Drop`); errors are swallowed like the existing `Drop` /
+    /// `with_page_session` saves so a snapshot failure never fails an
+    /// otherwise successful load or interaction. Each call rewrites the
+    /// entire snapshot atomically.
+    fn autosave_profile_session(&self) {
+        if self.profile.is_some() && !self.tabs.is_empty() {
+            let _ = self.save_profile_session();
+        }
+    }
+
     /// Restore tabs from a saved session file, loading each tab's page.
     pub async fn restore_session(&mut self, path: &Path) -> Result<()> {
         let bytes = read_locked(path)?
@@ -732,6 +1025,9 @@ impl Browser {
             self.tabs.push(tab);
         }
         self.active = data.active.min(self.tabs.len().saturating_sub(1));
+        // Persist any session-storage mutations made by scripts run
+        // while restoring (no-op for non-profile browsers).
+        self.autosave_profile_session();
         Ok(())
     }
 
@@ -760,6 +1056,55 @@ impl Drop for Browser {
             let _ = self.save_session(&profile.session_path());
         }
     }
+}
+
+/// `report.pdf` + 2 -> `report-2.pdf` (no extension -> `name-2`).
+fn suffixed_filename(filename: &str, suffix: u32) -> String {
+    match filename.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => {
+            format!("{stem}-{suffix}.{extension}")
+        }
+        _ => format!("{filename}-{suffix}"),
+    }
+}
+
+/// Extract the filename from a `Content-Disposition` header value.
+/// Handles `filename="..."` / `filename=token` and the RFC 5987
+/// `filename*=charset''percent-encoded` form (which wins when both are
+/// present). Deliberately simple: no whitespace folding or charset
+/// transcoding beyond percent-decoding as UTF-8 lossy.
+fn content_disposition_filename(header: &str) -> Option<String> {
+    let mut plain: Option<String> = None;
+    for part in header.split(';') {
+        let part = part.trim();
+        let Some((name, value)) = part.split_once('=') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if name == "filename*" {
+            let encoded = match value.split("''").nth(1) {
+                Some(rest) => rest,
+                None => value.trim_matches('"'),
+            };
+            let decoded = percent_decode(encoded).trim().trim_matches('"').to_owned();
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        } else if name == "filename" && plain.is_none() {
+            let unquoted = value
+                .strip_prefix('"')
+                .and_then(|rest| rest.strip_suffix('"'))
+                .unwrap_or(value)
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\");
+            let unquoted = unquoted.trim().to_owned();
+            if !unquoted.is_empty() {
+                plain = Some(unquoted);
+            }
+        }
+    }
+    plain
 }
 
 fn node_selector_path(

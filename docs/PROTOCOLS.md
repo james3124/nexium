@@ -7,7 +7,7 @@ in this repository (no external driver binary or wrapped browser).
 |---|---|---|
 | W3C WebDriver | `POST /session`, `/status` | Selenium, WebDriver clients |
 | CDP | `/json/*`, `/devtools/browser`, `/devtools/page/{id}` | Puppeteer, DevTools, Selenium `executeCdpCommand` |
-| REST | `/browser/*`, `/browser/dom`, `/browser/repo/*` | custom frameworks, AI agents |
+| REST | `/browser/*`, `/browser/dom`, `/browser/repo/*`, `/browser/bookmarks/*`, `/browser/downloads/*` | custom frameworks, AI agents |
 | MCP | stdio, `POST /mcp`, `/mcp/sse` | AI agents (OpenCode, Claude-style clients) |
 | WebDriver BiDi | `WS /session` | event-driven automation clients |
 
@@ -48,48 +48,64 @@ Discovery and transports:
 - `WS /devtools/browser` (Target domain; commands may carry `sessionId`
   from `Target.attachToTarget`, flattened-session style)
 
-Implemented domains/commands:
+Implemented commands (working tree: generated from a single-source registry
+in `src/api/cdp_registry.rs` — 71 dispatched commands total: 41 implemented
+and advertised, 25 stub dispatch-only, 5 unsupported. Only the 41 implemented
+commands appear in `GET /json/protocol` and `Schema.getDomains`, so advertised
+means implemented. Cargo verification of the registry build is still pending.
+Several advertised commands remain documented shims — see the honesty notes
+at the top of `cdp_registry.rs`):
 
-- **Browser**: `getVersion`, `getBrowserCommandLine`, `close`
-- **Target**: `getTargets`, `createTarget`, `closeTarget`,
-  `attachToTarget`, `setDiscoverTargets`, `setAutoAttach`,
-  `detachFromTarget`
-- **Page**: `enable`, `navigate`, `reload`, `captureScreenshot`
+- **Browser**: `getVersion` (`getBrowserCommandLine`, `close` are stubs)
+- **Target**: `getTargets`, `getTargetInfo`, `createTarget`, `closeTarget`,
+  `attachToTarget` (`activateTarget`, `setDiscoverTargets`, `setAutoAttach`,
+  `detachFromTarget` are stubs)
+- **Page**: `navigate`, `reload`, `captureScreenshot`
   (format, quality, `captureBeyondViewport`, document-space `clip` with
   scale), `getLayoutMetrics`, `getFrameTree`, `getNavigationHistory`,
-  `bringToFront`, `setLifecycleEventsEnabled`, `close`
-- **Runtime**: `enable`, `evaluate`, `callFunctionOn` (including
-  `objectId` values returned by `DOM.resolveNode`), `getProperties`,
-  `releaseObject`
-- **DOM**: `enable`, `getDocument` (full tree with nodeIds, attributes,
+  `getCookies`, `setCookie`, `deleteCookie`, `close`
+  (`enable`, `disable`, `bringToFront`, `setLifecycleEventsEnabled` are stubs)
+- **Runtime**: `evaluate`, `callFunctionOn` (including
+  `objectId` values returned by `DOM.resolveNode`)
+  (`enable`, `disable`, `getProperties`, `releaseObject` are stubs)
+- **DOM**: `getDocument` (full tree with nodeIds, attributes,
   template content), `describeNode`, `querySelector`, `querySelectorAll`,
-  `getOuterHTML`, `getAttributes`, `getBoxModel`, `resolveNode`, `focus`
+  `getOuterHTML`, `getAttributes`, `getBoxModel`, `getContentQuads`,
+  `getNodeForLocation`, `resolveNode`, `focus`, `scrollIntoViewIfNeeded`
+  (`enable`/`disable` are stubs)
 - **Input**: `dispatchMouseEvent` (move/release → hover/click),
   `dispatchKeyEvent` (key/text), `insertText`
-- **Emulation**: `setDeviceMetricsOverride` (viewport resize)
+- **Network**: `setCacheDisabled`, `clearBrowserCache`
+  (`enable` is a stub)
+- **Storage**: `getCookies`, `setCookies`, `clearDataForOrigin`
+  (`getUsageAndQuota` is a stub)
+- **Emulation**: `setDeviceMetricsOverride`, `clearDeviceMetricsOverride`
 - **Schema**: `getDomains`
-- Events: `Page.domContentEventFired`, `Page.loadEventFired`,
-  `Network.requestWillBeSent` / `responseReceived` / `loadingFinished`
-  (emitted after navigation from the request log)
+- Events (emitted after navigation regardless of any `*.enable` stub;
+  never advertised as commands): `Page.domContentEventFired`,
+  `Page.loadEventFired`, `Network.requestWillBeSent` / `responseReceived` /
+  `loadingFinished`, `Runtime.consoleAPICalled`, `Log.entryAdded`
 
-Additional implemented commands: `Page.getCookies/setCookie/deleteCookie`,
-`Storage.getCookies/setCookies/clearDataForOrigin/getUsageAndQuota` (zero
-usage/quota; no quota bookkeeping), `Network.setCacheDisabled/
-clearBrowserCache`, `Performance.enable/disable/getMetrics` (empty metric
-list), `Security.enable/disable`, `DOM.getNodeForLocation/getContentQuads/
-scrollIntoViewIfNeeded`, `Target.getTargetInfo/activateTarget`,
-`Emulation.clearDeviceMetricsOverride`, `Console.enable`, and
-`Runtime.consoleAPICalled`/`Log.entryAdded` events after navigation.
+Stub dispatch-only commands (accepted with a canned `{}`/empty result for
+wire compatibility, **not** advertised): `Browser.getBrowserCommandLine`,
+`Browser.close`, `Target.activateTarget/setDiscoverTargets/setAutoAttach/
+detachFromTarget`, `Page.enable/disable/bringToFront/
+setLifecycleEventsEnabled`, `Runtime.enable/disable/getProperties/
+releaseObject`, `DOM.enable/disable`, `Network.enable`,
+`Storage.getUsageAndQuota`, `Log.enable`, `Console.enable`,
+`Performance.enable/disable/getMetrics`, `Security.enable/disable`.
 
-Explicitly unsupported (returns a JSON-RPC error, never a fake success):
-`Fetch.enable/disable`, `Security.setIgnoreCertificateErrors`,
+Explicitly unsupported (returns `-32601`, never a fake success, not
+advertised): `Fetch.enable/disable`, `Security.setIgnoreCertificateErrors`,
 `Network.setExtraHTTPHeaders`, `Network.emulateNetworkConditions`.
 
-Not implemented: `DOMDebugger`, `CSS`, `Accessibility`, `Debugger`,
-`Profiler`, `HeapProfiler`, `Network` interception/caching controls,
-`Fetch`, `Page.printToPDF`, `Page.addScriptToEvaluateOnNewDocument`,
-`Overlay`, `Security`, `Storage`, `ServiceWorker`, `WebAudio`, `Media`,
-`Cast`, `WebAuthn`, and DOM mutation events.
+Not implemented (no dispatch arm; returns `-32601` as an unknown method):
+`DOMDebugger`, `CSS`, `Accessibility`, `Debugger`, `Profiler`,
+`HeapProfiler`, `Fetch` interception, `Page.printToPDF`,
+`Page.addScriptToEvaluateOnNewDocument`, `Overlay`, `ServiceWorker`,
+`WebAudio`, `Media`, `Cast`, `WebAuthn`, and DOM mutation events. Note
+`Security`/`Storage`/`Network` are partially implemented/stubbed above —
+only the commands listed there dispatch at all.
 
 ## WebDriver BiDi
 
@@ -137,7 +153,10 @@ and an optional viewport `region`; `vision_extract_text` takes an optional
 case-insensitive `query` and `region`; `vision_find_element` requires
 `description` and accepts `top_k`/`region`; `vision_click_target` requires
 `description` and accepts `execute`, `verify` and `button`; `vision_compare`
-accepts `threshold`, `min_pixels` and `save_artifacts`. A `region` is
+accepts `threshold`, `min_pixels`, `save_artifacts` and (working tree)
+`ignore_rects`/`ignore_focused` — responses then also carry `filtered_ratio`
+(excluding ignored pixels) and a `success_hint` derived from the filtered
+count. A `region` is
 `{x, y, width, height, scale?}` in viewport CSS pixels (`width`/`height`
 required). `snapshot` is a callable MCP alias for `vision_snapshot`; it is not
 advertised as a separate tool in `tools/list`.
@@ -191,7 +210,7 @@ model-backed locators are a trait-only extension point, not a shipped backend.
 ## Repositories (REST and MCP)
 
 Repository navigation shares the seven `repo_*` tools with REST
-`/browser/repo/*`; the REST body and MCP `arguments` are the same object and
+`/browser/repo/*` (working tree adds `repo_history`); the REST body and MCP `arguments` are the same object and
 responses mirror MCP `structuredContent`. Session selection uses the standard
 `session_id` (body or `X-Nexium-Session`), owned by the authenticated agent.
 
@@ -203,6 +222,7 @@ responses mirror MCP `structuredContent`. Session selection uses the standard
 | `repo_read` | `POST /browser/repo/read` | Bounded, numbered file text (`path`, `start_line`, `max_lines`). |
 | `repo_search` | `POST /browser/repo/search` | Local substring search over the bounded tree (`query`, `paths_only`). |
 | `repo_navigate` | `POST /browser/repo/navigate` | Follow `target` (`..`, `../src`, path or URL) or walk `direction: back|forward`. |
+| `repo_history` | `POST /browser/repo/history` | Recent commits (working tree), optionally filtered to a path. |
 
 Every response carries `{repo, rf, path, kind, source}` where `source` is
 `github` or `browser`; file responses add `text`, `lines:[{n,text}]`,
@@ -214,10 +234,36 @@ GitHub markup changes. Parsing rejects traversal, absolute shorthand paths and
 non-GitHub hosts. Bounds: `repo_max_tree_entries`, `repo_max_file_bytes`,
 `repo_cache_ttl_secs`/`repo_cache_max_entries`, and 1–2000 lines per read.
 
-`repo_history` is deferred (no commit-history tool/endpoint). Model/vision-based
-folder detection is an optional enhancement; the shipped browser backend uses
-DOM anchors, with `vision_find_element`/`vision_click_target` available for
-manual exploration. Full reference and examples: [REPOSITORIES.md](REPOSITORIES.md).
+`repo_history` is implemented in the working tree as the
+`POST /browser/repo/history` endpoint above plus the MCP `repo_history` tool.
+Model/vision-based folder detection remains an optional enhancement; the
+shipped browser backend uses DOM anchors, with
+`vision_find_element`/`vision_click_target` available for manual exploration.
+Full reference and examples: [REPOSITORIES.md](REPOSITORIES.md).
+
+## Bookmarks and downloads (REST and MCP, working tree)
+
+| MCP tool | REST endpoint | Purpose |
+|---|---|---|
+| `browser_bookmarks_add` | `POST /browser/bookmarks/add` | Add or update (by URL) a bookmark on the session browser; returns `{bookmark, bookmarks}`. |
+| `browser_bookmarks_list` | `POST /browser/bookmarks/list` | List the session browser's bookmarks; returns `{bookmarks}`. |
+| `browser_bookmarks_remove` | `POST /browser/bookmarks/remove` | Remove a bookmark by URL; returns `{removed, bookmarks}`. |
+| `browser_downloads_add` | `POST /browser/downloads/add` | Download a URL into the session's download queue; returns `{download, downloads}`. |
+| `browser_downloads_list` | `POST /browser/downloads/list` | List the session's downloads; returns `{downloads}`. |
+| `browser_downloads_remove` | `POST /browser/downloads/remove` | Remove a download by entry id (deletes its file where present); returns `{removed, downloads}`. |
+| `browser_downloads_clear` | `POST /browser/downloads/clear` | Clear the session's download queue (deletes recorded files where present); returns `{downloads}` (empty). |
+
+Bookmarks persist for profile browsers and fall back to in-memory storage for
+non-profile browsers. Session selection is the standard `session_id` (body or
+`X-Nexium-Session`), owned by the authenticated agent, as with the other
+browser tools.
+
+## Storage quota (config)
+
+Web Storage (`localStorage`/`sessionStorage`) writes are bounded by the
+`storage_quota_bytes` config (default 5 MiB; `0` disables the quota). Entries
+are metered as UTF-16 code-unit count × 2 bytes per key+value; a write that
+would exceed a non-zero quota throws instead of storing.
 
 ## Client compatibility notes
 

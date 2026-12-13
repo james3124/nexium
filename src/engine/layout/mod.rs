@@ -7,11 +7,11 @@ use std::sync::Arc;
 use image::RgbaImage;
 use url::Url;
 
-use crate::engine::css::values::{Clear, Float, TableLayout};
+use crate::engine::css::values::{Clear, Float, GridAreaRect, TableLayout, grid_area_rects};
 use crate::engine::css::{
     AlignContent, AlignItems, AlignSelf, BorderCollapse, BorderStyle, CaptionSide, ComputedStyle,
-    Display, Edges, FlexWrap, GridPlacement, GridTrack, JustifyContent, Length, Overflow, Position,
-    StyleResolver, TextAlign, Viewport, WhiteSpace, parse_declaration_list,
+    Display, Edges, FlexWrap, GridAutoFlow, GridPlacement, GridTrack, JustifyContent, Length,
+    Overflow, Position, StyleResolver, TextAlign, Viewport, WhiteSpace, parse_declaration_list,
 };
 use crate::engine::dom::{Document, Namespace, NodeData, NodeId};
 use crate::engine::text::FontSet;
@@ -3219,16 +3219,27 @@ impl<'a> LayoutEngine<'a> {
         Some(fraction)
     }
 
-    /// Expand `auto-fit`/`auto-fill` repetitions for a given container width.
-    fn expand_grid_tracks(
+    /// Expand `auto-fit`/`auto-fill` repetitions for a given container
+    /// width, along with the per-line names:
+    /// names before/after an auto-repeat segment stay on the lines
+    /// before/after the whole segment (names inside the segment are
+    /// dropped at parse time).
+    fn expand_grid_tracks_with_names(
         &self,
         tracks: &[GridTrack],
+        line_names: &[Vec<String>],
         width: f32,
         gap: f32,
         style: &ComputedStyle,
-    ) -> Vec<GridTrack> {
+    ) -> (Vec<GridTrack>, Vec<Vec<String>>) {
         let mut expanded = Vec::new();
-        for track in tracks {
+        let mut names: Vec<Vec<String>> = vec![Vec::new()];
+        for (index, track) in tracks.iter().enumerate() {
+            if let Some(line) = line_names.get(index)
+                && let Some(current) = names.last_mut()
+            {
+                merge_layout_line_names(current, line);
+            }
             if let GridTrack::AutoRepeat {
                 fill: _,
                 min,
@@ -3241,13 +3252,30 @@ impl<'a> LayoutEngine<'a> {
                     .max(1.0);
                 let count = (((width + gap) / (min_px + gap)).floor() as usize).max(1);
                 for _ in 0..count {
-                    expanded.extend(inner.iter().cloned());
+                    for inner_track in inner {
+                        expanded.push(inner_track.clone());
+                        names.push(Vec::new());
+                    }
                 }
             } else {
                 expanded.push(track.clone());
+                names.push(Vec::new());
             }
         }
-        expanded
+        if tracks.is_empty() {
+            if let Some(line) = line_names.first()
+                && let Some(current) = names.last_mut()
+            {
+                merge_layout_line_names(current, line);
+            }
+        } else if let Some(line) = line_names.get(tracks.len())
+            && let Some(current) = names.last_mut()
+        {
+            merge_layout_line_names(current, line);
+        }
+        names.resize(expanded.len() + 1, Vec::new());
+        names.truncate(expanded.len() + 1);
+        (expanded, names)
     }
 
     #[allow(clippy::needless_range_loop)]
@@ -3281,14 +3309,31 @@ impl<'a> LayoutEngine<'a> {
             )
             .unwrap_or(0.0)
             .max(0.0);
-        let template_columns = self.expand_grid_tracks(
+        let (template_columns, template_column_names) = self.expand_grid_tracks_with_names(
             &style.grid_template_columns,
+            &style.grid_template_column_line_names,
             content_width,
             repeat_gap,
             style,
         );
-        let template_rows =
-            self.expand_grid_tracks(&style.grid_template_rows, content_width, repeat_gap, style);
+        let (template_rows, template_row_names) = self.expand_grid_tracks_with_names(
+            &style.grid_template_rows,
+            &style.grid_template_row_line_names,
+            content_width,
+            repeat_gap,
+            style,
+        );
+        // Named areas contribute implicit lines (and implicit tracks
+        // when they are larger than the explicit templates).
+        let area_rects = grid_area_rects(&style.grid_template_areas);
+        let area_columns = style.grid_template_areas.first().map_or(0, |row| row.len());
+        let area_rows = style.grid_template_areas.len();
+        let explicit_cols = template_columns.len().max(area_columns);
+        let explicit_rows = template_rows.len().max(area_rows);
+        let column_line_names =
+            combined_grid_line_names(&template_column_names, explicit_cols, &area_rects, false);
+        let row_line_names =
+            combined_grid_line_names(&template_row_names, explicit_rows, &area_rects, true);
 
         let mut items: Vec<GridItem> = Vec::new();
         for (order, child) in self.doc.children(node).to_vec().into_iter().enumerate() {
@@ -3303,17 +3348,21 @@ impl<'a> LayoutEngine<'a> {
                 self.positioned.push(child);
                 continue;
             }
-            let explicit_cols = template_columns.len().max(1);
-            let explicit_rows = template_rows.len().max(1);
             let (col, col_span) = grid_axis(
-                child_style.grid_column_start,
-                child_style.grid_column_end,
+                &child_style.grid_column_start,
+                &child_style.grid_column_end,
                 explicit_cols,
+                &column_line_names,
+                &area_rects,
+                false,
             );
             let (row, row_span) = grid_axis(
-                child_style.grid_row_start,
-                child_style.grid_row_end,
+                &child_style.grid_row_start,
+                &child_style.grid_row_end,
                 explicit_rows,
+                &row_line_names,
+                &area_rects,
+                true,
             );
             items.push(GridItem {
                 node: child,
@@ -3334,8 +3383,8 @@ impl<'a> LayoutEngine<'a> {
                 .then(a.order.cmp(&b.order))
         });
 
-        let mut columns = template_columns.len().max(1);
-        let mut rows = template_rows.len().max(1);
+        let mut columns = explicit_cols.max(1);
+        let mut rows = explicit_rows.max(1);
         for item in &items {
             if let Some(col) = item.col {
                 columns = columns.max(col + item.col_span);
@@ -3344,6 +3393,56 @@ impl<'a> LayoutEngine<'a> {
                 rows = rows.max(row + item.row_span);
             }
         }
+
+        // `grid-auto-flow` direction and packing mode. The cross-axis
+        // extent used by fully-auto placement is frozen here from the
+        // explicit tracks plus any cells implied by definite placements
+        // (and, following the spec's implicit-track determination, at
+        // least the largest span of an item without a definite position
+        // in that axis). `rows`/`columns` themselves keep growing below
+        // for track sizing as items are placed. With no explicit rows
+        // (or columns) the `.max(1)` above gives a single-track extent,
+        // so column flow degrades to one row across implicit columns,
+        // mirroring row flow with no explicit columns stacking down one
+        // column.
+        let column_flow = style.grid_auto_flow.is_column();
+        let dense = matches!(
+            style.grid_auto_flow,
+            GridAutoFlow::RowDense | GridAutoFlow::ColumnDense
+        );
+        let flow_columns = if column_flow {
+            columns
+        } else {
+            columns.max(
+                items
+                    .iter()
+                    .filter(|item| item.col.is_none())
+                    .map(|item| item.col_span)
+                    .max()
+                    .unwrap_or(1),
+            )
+        };
+        let flow_rows = if column_flow {
+            rows.max(
+                items
+                    .iter()
+                    .filter(|item| item.row.is_none())
+                    .map(|item| item.row_span)
+                    .max()
+                    .unwrap_or(1),
+            )
+        } else {
+            rows
+        };
+        // Sparse placement cursor (shared by fully-auto items and, by
+        // flow direction, items with only the cross-axis position
+        // definite). Dense flows ignore it and restart at the origin.
+        let mut cursor_row = 0usize;
+        let mut cursor_col = 0usize;
+        // Per-line start for items locked to one line by the sparse
+        // "locked" step: in row flow items with a definite row, in
+        // column flow items with a definite column.
+        let mut locked_line_cursor: HashMap<usize, usize> = HashMap::new();
 
         let mut occupied: Vec<Vec<bool>> = Vec::new();
         let fits = |occupied: &Vec<Vec<bool>>, row: usize, col: usize, rs: usize, cs: usize| {
@@ -3381,46 +3480,141 @@ impl<'a> LayoutEngine<'a> {
                 item.placed_col = col;
             }
         }
-        // Auto-place the rest in row-major order.
+        // Auto-place the rest. Row flow searches along a row before
+        // wrapping to the next row; column flow is the transpose
+        // (down a column, then the next column). Dense flows restart
+        // every search at the origin; sparse flows resume from the
+        // placement cursor and never search backwards, so a hole left
+        // behind the cursor is not backfilled.
         for item in items.iter_mut() {
             if item.row.is_some() && item.col.is_some() {
                 continue;
             }
-            if let (None, Some(col)) = (item.row, item.col) {
-                let mut row = 0usize;
+            // Items locked to one line by the flow's cross axis: a
+            // definite row in row flow, a definite column in column
+            // flow. Sparse packing keeps a per-line cursor past the
+            // items this step already placed on that line; dense
+            // packing scans the line from its start.
+            if !column_flow && item.row.is_some() && item.col.is_none() {
+                let row = item.row.unwrap();
+                let mut col = if dense {
+                    0
+                } else {
+                    locked_line_cursor.get(&row).copied().unwrap_or(0)
+                };
+                while !fits(&occupied, row, col, item.row_span, item.col_span) {
+                    col += 1;
+                }
+                item.placed_row = row;
+                item.placed_col = col;
+                mark(&mut occupied, row, col, item.row_span, item.col_span);
+                if !dense {
+                    locked_line_cursor.insert(row, col + item.col_span);
+                }
+                columns = columns.max(col + item.col_span);
+                continue;
+            }
+            if column_flow && item.col.is_some() && item.row.is_none() {
+                let col = item.col.unwrap();
+                let mut row = if dense {
+                    0
+                } else {
+                    locked_line_cursor.get(&col).copied().unwrap_or(0)
+                };
                 while !fits(&occupied, row, col, item.row_span, item.col_span) {
                     row += 1;
                 }
                 item.placed_row = row;
                 item.placed_col = col;
                 mark(&mut occupied, row, col, item.row_span, item.col_span);
+                if !dense {
+                    locked_line_cursor.insert(col, row + item.row_span);
+                }
                 rows = rows.max(row + item.row_span);
                 continue;
             }
-            if let (Some(row), None) = (item.row, item.col) {
-                let mut col = 0usize;
+            // Remaining items with one definite axis share the sparse
+            // cursor: a definite column in row flow, a definite row
+            // in column flow. Setting the cursor's cross coordinate
+            // behind its previous value advances it one line forward.
+            if !column_flow {
+                if let Some(col) = item.col {
+                    let mut row = if dense {
+                        0
+                    } else {
+                        if col < cursor_col {
+                            cursor_row += 1;
+                        }
+                        cursor_col = col;
+                        cursor_row
+                    };
+                    while !fits(&occupied, row, col, item.row_span, item.col_span) {
+                        row += 1;
+                    }
+                    item.placed_row = row;
+                    item.placed_col = col;
+                    mark(&mut occupied, row, col, item.row_span, item.col_span);
+                    if !dense {
+                        cursor_row = row;
+                    }
+                    rows = rows.max(row + item.row_span);
+                    continue;
+                }
+            } else if let Some(row) = item.row {
+                let mut col = if dense {
+                    0
+                } else {
+                    if row < cursor_row {
+                        cursor_col += 1;
+                    }
+                    cursor_row = row;
+                    cursor_col
+                };
                 while !fits(&occupied, row, col, item.row_span, item.col_span) {
                     col += 1;
                 }
                 item.placed_row = row;
                 item.placed_col = col;
                 mark(&mut occupied, row, col, item.row_span, item.col_span);
+                if !dense {
+                    cursor_col = col;
+                }
                 columns = columns.max(col + item.col_span);
                 continue;
             }
-            let mut row = 0usize;
-            let (found_row, found_col) = 'search: loop {
-                let mut col = 0usize;
-                loop {
-                    if fits(&occupied, row, col, item.row_span, item.col_span) {
-                        if col < columns {
-                            break 'search (row, col);
+            // Fully automatic items: both axes are auto here.
+            let start_row = if dense { 0 } else { cursor_row };
+            let start_col = if dense { 0 } else { cursor_col };
+            let (found_row, found_col) = if column_flow {
+                let mut col = start_col;
+                'column_search: loop {
+                    let mut row = if col == start_col { start_row } else { 0 };
+                    loop {
+                        if fits(&occupied, row, col, item.row_span, item.col_span) {
+                            if row + item.row_span <= flow_rows {
+                                break 'column_search (row, col);
+                            }
+                            break;
                         }
-                        break;
+                        row += 1;
                     }
                     col += 1;
                 }
-                row += 1;
+            } else {
+                let mut row = start_row;
+                'row_search: loop {
+                    let mut col = if row == start_row { start_col } else { 0 };
+                    loop {
+                        if fits(&occupied, row, col, item.row_span, item.col_span) {
+                            if col + item.col_span <= flow_columns {
+                                break 'row_search (row, col);
+                            }
+                            break;
+                        }
+                        col += 1;
+                    }
+                    row += 1;
+                }
             };
             item.placed_row = found_row;
             item.placed_col = found_col;
@@ -3431,6 +3625,10 @@ impl<'a> LayoutEngine<'a> {
                 item.row_span,
                 item.col_span,
             );
+            if !dense {
+                cursor_row = found_row;
+                cursor_col = found_col;
+            }
             rows = rows.max(found_row + item.row_span);
             columns = columns.max(found_col + item.col_span);
         }
@@ -3891,27 +4089,182 @@ fn resolve_block_height(
     }
 }
 
-fn grid_axis(start: GridPlacement, end: GridPlacement, explicit: usize) -> (Option<usize>, usize) {
+fn merge_layout_line_names(line: &mut Vec<String>, names: &[String]) {
+    for name in names {
+        if !line.contains(name) {
+            line.push(name.clone());
+        }
+    }
+}
+
+/// Explicit line names padded to `explicit_tracks + 1` lines, plus
+/// the implicit `<area>-start` / `<area>-end` lines of every named
+/// area on this axis.
+fn combined_grid_line_names(
+    explicit: &[Vec<String>],
+    explicit_tracks: usize,
+    areas: &[GridAreaRect],
+    is_row: bool,
+) -> Vec<Vec<String>> {
+    let mut lines: Vec<Vec<String>> = vec![Vec::new(); explicit_tracks + 1];
+    for (index, names) in explicit.iter().enumerate().take(lines.len()) {
+        merge_layout_line_names(&mut lines[index], names);
+    }
+    for rect in areas {
+        let (start, end) = if is_row {
+            (rect.row_start, rect.row_end)
+        } else {
+            (rect.col_start, rect.col_end)
+        };
+        if start < lines.len() {
+            merge_layout_line_names(&mut lines[start], &[format!("{}-start", rect.name)]);
+        }
+        if end < lines.len() {
+            merge_layout_line_names(&mut lines[end], &[format!("{}-end", rect.name)]);
+        }
+    }
+    lines
+}
+
+fn named_line_positions(name: &str, lines: &[Vec<String>]) -> Vec<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, names)| names.iter().any(|n| n == name))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Resolve a named placement to a 0-based line index. The occurrence
+/// `index` counts lines carrying `name` from the start (`1`, `2`, …)
+/// or from the end (`-1` is the last). When no line carries the name
+/// but `name` is a named area, the start side resolves to the area's
+/// start line and the end side to its end line (the `grid-area:
+/// <name>` behaviour). Unknown names return `None` (automatic
+/// placement). For a bare end name that resolves at or before a
+/// definite start line, the next line with that name after the
+/// start is used when one exists.
+fn resolve_named_line(
+    name: &str,
+    index: i32,
+    is_start: bool,
+    lines: &[Vec<String>],
+    areas: &[GridAreaRect],
+    is_row: bool,
+    start_hint: Option<usize>,
+) -> Option<usize> {
+    let positions = named_line_positions(name, lines);
+    if !positions.is_empty() {
+        let wanted = if index < 0 {
+            positions.len() as i64 + index as i64
+        } else {
+            index.max(1) as i64 - 1
+        };
+        let resolved = usize::try_from(wanted)
+            .ok()
+            .and_then(|i| positions.get(i).copied())?;
+        if !is_start
+            && index == 1
+            && let Some(start) = start_hint
+            && resolved <= start
+            && let Some(later) = positions.iter().find(|&&p| p > start)
+        {
+            return Some(*later);
+        }
+        return Some(resolved);
+    }
+    let rect = areas.iter().find(|rect| rect.name == name)?;
+    Some(match (is_row, is_start) {
+        (true, true) => rect.row_start,
+        (true, false) => rect.row_end,
+        (false, true) => rect.col_start,
+        (false, false) => rect.col_end,
+    })
+}
+
+/// The `index`-th line named `name` strictly after `after`
+/// (`span <index> <name>` on the end side).
+fn span_named_forward(
+    name: &str,
+    index: i32,
+    after: usize,
+    lines: &[Vec<String>],
+) -> Option<usize> {
+    let nth = index.max(1) as usize;
+    named_line_positions(name, lines)
+        .into_iter()
+        .filter(|&p| p > after)
+        .nth(nth - 1)
+}
+
+/// The `index`-th line named `name` strictly before `before`,
+/// counting backwards (`span <index> <name>` on the start side).
+fn span_named_backward(
+    name: &str,
+    index: i32,
+    before: usize,
+    lines: &[Vec<String>],
+) -> Option<usize> {
+    let nth = index.max(1) as usize;
+    named_line_positions(name, lines)
+        .into_iter()
+        .filter(|&p| p < before)
+        .rev()
+        .nth(nth - 1)
+}
+
+fn grid_axis(
+    start: &GridPlacement,
+    end: &GridPlacement,
+    explicit: usize,
+    line_names: &[Vec<String>],
+    areas: &[GridAreaRect],
+    is_row: bool,
+) -> (Option<usize>, usize) {
     let line_index = |line: i32| -> usize {
         if line > 0 {
             (line - 1) as usize
         } else {
-            (explicit as i32 + line + 1).max(0) as usize
+            (explicit as i64 + line as i64 + 1).max(0) as usize
         }
     };
-    let start_index = match start {
-        GridPlacement::Line(line) => Some(line_index(line)),
+    let definite = |placement: &GridPlacement, is_start: bool, hint: Option<usize>| match placement
+    {
+        GridPlacement::Line(line) => Some(line_index(*line)),
+        GridPlacement::Named { name, index } => {
+            resolve_named_line(name, *index, is_start, line_names, areas, is_row, hint)
+        }
         _ => None,
     };
-    let span = match end {
-        GridPlacement::Span(span) => span.max(1) as usize,
-        GridPlacement::Line(line) => start_index
-            .map(|start| line_index(line).saturating_sub(start).max(1))
-            .unwrap_or(1),
-        GridPlacement::Auto => match start {
-            GridPlacement::Span(span) => span.max(1) as usize,
-            _ => 1,
-        },
+    let plain_span = |placement: &GridPlacement| match placement {
+        GridPlacement::Span(span) => Some((*span).max(1) as usize),
+        GridPlacement::SpanNamed { index, .. } => Some((*index).max(1) as usize),
+        _ => None,
+    };
+
+    let end_plain = definite(end, false, None);
+    let mut start_index = definite(start, true, None);
+    if start_index.is_none()
+        && let GridPlacement::SpanNamed { name, index } = start
+        && let Some(end_line) = end_plain
+    {
+        start_index = span_named_backward(name, *index, end_line, line_names);
+    }
+    let mut end_index = definite(end, false, start_index);
+    if end_index.is_none()
+        && let GridPlacement::SpanNamed { name, index } = end
+        && let Some(start_line) = start_index
+    {
+        end_index = span_named_forward(name, *index, start_line, line_names);
+    }
+
+    let span = if let Some(s) = start_index {
+        match end_index {
+            Some(e) => e.saturating_sub(s).max(1),
+            None => plain_span(end).unwrap_or(1),
+        }
+    } else {
+        plain_span(end).or_else(|| plain_span(start)).unwrap_or(1)
     };
     (start_index, span)
 }
@@ -4139,6 +4492,13 @@ fn transform_subtree(
 }
 
 fn apply_transforms(box_: &mut LayoutBox, root_font_size: f32, viewport: Viewport) {
+    // Note: `rotate_deg` is deliberately not applied to layout geometry
+    // here. Rotation is a paint-time effect in this engine (see
+    // `paint_rotated_box` in paint/mod.rs, which rotates about the centre
+    // of the rect produced by the translate/scale applied below); baking
+    // it into axis-aligned rects would distort the box. Layout rects and
+    // hit testing therefore remain unrotated, as with other transforms
+    // in CSS (they affect painting, not layout).
     let transform = box_.style.transform;
     if !transform.is_identity() {
         let style = Arc::clone(&box_.style);

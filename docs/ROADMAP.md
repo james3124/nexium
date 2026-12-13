@@ -1,8 +1,13 @@
 # NexiumX Development Roadmap and Status
 
-Updated: 2026-11-24
+Updated: 2026-12-13
 
 Legend: `[x]` implemented and tested · `[~]` implemented as a documented subset
+
+> Working-tree note (2026-12-13): items marked "(working tree)" below are
+> implemented in the uncommitted tree and passed targeted agent suites; the
+> parent integrated build/regression pass is still pending. Older `[x]`
+> items predate this batch.
 
 ## Phase 1 — Foundation (complete)
 
@@ -101,15 +106,18 @@ self-contained demo renders flexbox cards, borders, form controls and text to
 
 ### Phase 2 remaining gaps (tracked for later phases)
 
-- Basic CSS Grid now exists (Phase 7), as do reverse flex directions and
+- Basic CSS Grid now exists (Phase 7), including column flow with sparse/
+  dense packing (working tree), as do reverse flex directions and
   `flex-wrap: wrap` with `flex-direction: column` (definite height); floats
   with basic inline wrapping and `clear` are implemented. Subgrid, named grid
   lines/areas and full stacking-context semantics remain unimplemented.
 - Table layout now covers rowspan, border-collapse, captions and
   `table-layout: fixed` with `<col>`/first-row column widths; advanced table
   algorithms remain future work.
-- Transforms, transitions, animations and box shadows are not implemented
-  (targets for Phase 7).
+- Transforms and box shadows are implemented (targets for Phase 7 delivered
+  in the working tree: `translate`/`scale` in layout, paint-time `rotate()`
+  subtree rasterisation with documented limits, and outer/inset `box-shadow`
+  painting). Transitions and animations remain unimplemented.
 - Pseudo-elements other than `::before`/`::after` do not render; generated
   content is inline-only.
 - `@namespace` declarations, `min()`/`max()`/`clamp()` and calc/range syntax in
@@ -139,6 +147,15 @@ self-contained demo renders flexbox cards, borders, form controls and text to
 - [x] Dynamic `<script>` injection and `document.write`; ES modules with
       static import/export/re-export resolution and dynamic `import()` across
       inline, relative, absolute, `data:` and http(s) sources, cached per URL.
+- [x] (working tree) `Element.matches`/`closest`; `document.readyState`
+      lifecycle (`loading`/`interactive`/`complete`) with `readystatechange`;
+      import-map `scopes` and dynamically added maps (first map only read);
+      module/`fetch` CORS + MIME enforcement with preflight and `no-cors`;
+      worker `fetch`/`importScripts` for classic workers (blocking behind a
+      promise / synchronous); Web Storage quota (`storage_quota_bytes`,
+      UTF-16×2, `0` disables); page WebSocket binary/`Blob` + subprotocols +
+      bounded outbound queue. Layout-backed observer geometry/scroll publishing
+      also lands here (regression rerun pending).
 - [x] Script execution during page load (inline and external sources, order,
       charset, enable/disable, error/console capture).
 
@@ -149,15 +166,20 @@ render the updated DOM.
 
 - ES modules resolve static import/export/re-export and dynamic `import()`
   across relative/absolute/data/http(s) URLs with cached instances; bare
-  specifiers resolve through `<script type="importmap">` exact and
-  trailing-slash mappings, and `type: "module"` workers execute their static
-  import graphs. Import-map `scopes`, dynamically added maps, CORS/MIME
-  enforcement and worker `fetch`/`importScripts` remain unimplemented.
-- IntersectionObserver/ResizeObserver exist but approximate geometry from
-  inline styles/attributes/window size because the JS runtime cannot see
-  layout boxes; `characterData` is detected by snapshot diffing.
-- Fetch is blocking behind a promise with no CORS, streaming bodies or true
-  mid-flight abort; XHR is synchronous and minimal.
+  specifiers resolve through `<script type="importmap">` exact, trailing-slash
+  and `scopes` mappings (working tree; only the first map is read, including
+  dynamically added ones), and `type: "module"` workers execute their static
+  import graphs. CORS/MIME enforcement for modules/`fetch` and classic-worker
+  `fetch`/`importScripts` are implemented in the working tree (worker fetch
+  blocks the worker thread behind its promise; `importScripts` is rejected in
+  module workers; nested workers remain unsupported).
+- IntersectionObserver/ResizeObserver are layout-backed in the working tree
+  (host publishes layout rects + scroll; regression rerun pending) instead of
+  approximating from inline styles/attributes/window size; `characterData`
+  is detected by snapshot diffing.
+- Fetch is blocking behind a promise with CORS/preflight/`no-cors`/MIME
+  checks (working tree) but no streaming bodies or true mid-flight abort;
+  XHR is synchronous and minimal.
 - DOM collections expose NodeList-style methods (`item`, `forEach`, `keys`,
   `values`, `entries`, iteration) with static `querySelectorAll` results and
   live `childNodes`/`children`/collection results; `style` exposes
@@ -190,14 +212,23 @@ multiple tabs, profiles and restored sessions.
 ### Phase 4 remaining gaps (tracked)
 
 - IndexedDB now covers indexes (including unique constraints), cursors,
-  key ranges, compound keys and autoIncrement; transaction isolation and
-  cross-tab version-change blocking remain unimplemented. Stored values are
-  JSON-structured rather than full structured-clones.
+  key ranges, compound keys and autoIncrement. Working tree adds transaction
+  modes/scopes with abort + deferred persist, cross-runtime freshness merge
+  (per-key 3-way delta replay; whole-file races remain last-rename-wins),
+  process-local `versionchange` blocking (5b — in-process registry only,
+  pump-driven; separate processes are not coordinated), and a
+  structured-clone codec for stored values (legacy plain-JSON files readable;
+  depth cap 512, typed-array view sharing not preserved, functions/symbols/
+  DOM nodes raise `DataCloneError`). Full spec transaction isolation is not
+  claimed.
 - Cookies implement SameSite/public-suffix rules, and fresh-GET cache entries
   revalidate with `ETag`/`Last-Modified`.
-- Session storage survives only explicit session save/restore; there is no
-  crash recovery, quota enforcement or storage eviction.
-- No bookmarks, downloads queue or permission API is exposed yet.
+- Session storage survives explicit session save/restore, and profile
+  browsers autosave the session snapshot for crash recovery (working tree).
+  Web Storage quota enforcement exists via `storage_quota_bytes` (default
+  5 MiB, UTF-16×2, `0` disables); storage eviction remains unimplemented.
+- Bookmarks (profile-persisted, memory fallback) and a downloads queue are
+  exposed over REST/MCP in the working tree; a permission API is not exposed.
 
 ## Phase 5 — Visual and interaction system (complete)
 
@@ -233,9 +264,10 @@ descriptions instead of CSS selectors.
 
 - Host events report `isTrusted`; link clicks record/follow navigation, forms
   submit GET/POST, Tab/Shift+Tab traverse focus, and contenteditable editing
-  plus logical selection ranges work. IME composition is not implemented and
-  interaction state may not persist across API calls that recreate the page
-  session.
+  plus logical selection ranges work. IME composition is not implemented.
+  Working tree: focus/hover/selection/pending-navigation persist per tab
+  across Tab switches and API-driven session recreation via captured
+  interaction state (live JS timers/listeners are not snapshotted).
 - Hover drives `:hover` styling and JS events; `:focus`, `:focus-visible` and
   `:focus-within` now match the focused element, including script-driven focus.
 - Hit testing approximates stacking contexts; scrollbars, scroll chaining and
@@ -247,6 +279,9 @@ descriptions instead of CSS selectors.
 - Accessibility roles/names are heuristic but broader (ARIA and tag mapping,
   states, live-region hints); inline `srcdoc`/raw-content iframes are traversed,
   external iframe `src` loading is not.
+- Vision pixel diffs gain `filtered_ratio` with `ignore_rects`/`ignore_focused`
+  filtering, and `success_hint` is derived from the filtered count (working
+  tree).
 - Vision text/element facts are derived from the DOM and layout and remain
   exact. Canvas/`<img>` text is covered by the opt-in, bounded `glyph` OCR
   backend (`none` is default; no model weights or GPU); DOM text does not need
@@ -268,6 +303,13 @@ descriptions instead of CSS selectors.
   tools/list and tools/call with all 19 documented `browser_*` tools plus seven
   `vision_*` tools (`snapshot` alias included in dispatch), JSON schemas,
   descriptions, structured content and tool error results.
+- [x] (working tree) `browser_bookmarks_add/list/remove` and
+  `browser_downloads_add/list/remove/clear` MCP tools with REST parity
+  (`/browser/bookmarks/*`, `/browser/downloads/*`); `repo_history` MCP/REST
+  (`POST /browser/repo/history`); CDP registry of 71 dispatched commands
+  (41 implemented/advertised, 25 stub dispatch-only, 5 unsupported
+  `-32601`) generating `/json/protocol` + `Schema.getDomains` — advertised
+  means implemented, cargo verification still pending.
 - [x] Vision REST routes `POST /browser/vision/{snapshot,analyze,extract-text,
   find-element,click-target,act,compare}` returning the same payload as MCP
   `structuredContent`, with `vision_enabled` as a master switch and per-request
@@ -280,7 +322,8 @@ descriptions instead of CSS selectors.
   configurable screenshot formats.
 - [x] Native WebDriver subset (`/session`, navigation, CSS element
   find/click/keys, execute, screenshot) and CDP subset (`/json/*` discovery,
-  `/devtools/page/{id}` WebSocket, Browser/Target/Page/Runtime domains).
+  `/devtools/page/{id}` WebSocket, Browser/Target/Page/Runtime domains;
+  working tree: registry truth — see above).
 
 Deliverable achieved: external AI agents can control NexiumX through REST,
 WebSocket or MCP without internal Rust access.
@@ -306,16 +349,28 @@ WebSocket or MCP without internal Rust access.
 ## Phase 7 — Modern web compatibility (complete subset)
 
 - [x] CSS Grid: explicit/implicit tracks, `repeat()`, fr/length/auto tracks,
-      spans, line placement, auto-placement, gaps, stretch and alignment.
+      spans, line placement, auto-placement (working tree: column flow,
+      sparse + dense), gaps, stretch and alignment.
 - [x] Advanced flexbox: row/column reverse and column main-axis justify;
-      row wrapping retained (column wrapping remains tracked).
+      row and column wrapping (column with a definite height).
 - [x] SVG painting: groups, viewBox scaling, rect/circle/ellipse/line/
       polyline/polygon/path, fill/stroke, opacity, fill rules, linear/radial
-      gradients, patterns, simple transforms and text.
+      gradients, patterns, simple transforms and text. Working tree adds
+      affine transforms, rect `rx`/`ry`, `<use>`, `<image>` (`data:`/preloaded),
+      `<clipPath>`, limited filters (`feFlood`/`feColorMatrix`/`feGaussianBlur`/
+      `feOffset`/`feComposite`/`feMerge`/`feImage`) and masks.
 - [x] Canvas 2D subset: rects, paths, arcs, text, gradients, `drawImage`,
       styles, transforms, save/restore, toDataURL, and screenshot integration.
+      Working tree adds curves, `ellipse`, `roundRect`, `arcTo`, `clip`,
+      `getImageData`/`putImageData`, `createPattern` and basic shadows.
 - [x] Page WebSocket client and Web Workers with postMessage, plus
       matchMedia/getComputedStyle/structuredClone/requestIdleCallback.
+      Working tree adds WebSocket binary/`Blob`/subprotocols/bounded outbound
+      queue and classic-worker `fetch`/`importScripts` (blocking).
+- [x] (working tree) CSS `box-shadow` painting; `rotate()` subtree
+      rasterisation about the box centre (paint-time only, 24M-pixel offscreen
+      cap with unrotated fallback; layout/hit testing unrotated); computed-style
+      `boxShadow` + rotate-aware `transform` matrix.
 - [x] Responsive media behavior via the CSS engine and JS matchMedia.
 
 Deliverable achieved: substantially broader compatibility for modern layouts,
@@ -323,14 +378,19 @@ graphics and scripted pages, with unsupported areas explicitly tracked.
 
 ### Phase 7 remaining gaps (tracked)
 
-- CSS transitions, animations, floats, subgrid, named grid lines/areas and
-  flex column wrapping. `repeat(auto-fit/auto-fill, minmax(...))` and
-  `translate`/`scale` transforms are implemented; `rotate()` parses but is not
-  rasterized.
+- CSS transitions, animations, subgrid and named grid lines/areas remain.
+  Floats/`clear` and flex column wrapping (definite height) are implemented
+  (Phase 2). `repeat(auto-fit/auto-fill, minmax(...))`, `translate`/`scale`
+  transforms, paint-time `rotate()` rasterisation and `box-shadow` painting
+  are implemented (working tree for the last two; rotate limits in STATUS).
 - Canvas text (with kerning), gradients and `drawImage` (canvases, `data:` and
-  network `<img>` images) exist; path effects and shadows remain. SVG
-  gradients, patterns, fill rules and opacity exist; filters, gradient
-  transforms and full transform syntax remain. HTTP/3 is still deferred.
+  network `<img>` images) exist; working tree adds curves/`ellipse`/
+  `roundRect`/`arcTo`/`clip`/`getImageData`/`putImageData`/`createPattern`/
+  basic (box-blur) shadows. SVG gradients, patterns, fill rules and opacity
+  exist; working tree adds affine transforms, `rx`/`ry`, `<use>`, `<image>`,
+  `<clipPath>`, masks and the limited filter set above (unknown primitives
+  pass through; advanced gradient transforms and full transform syntax
+  remain). HTTP/3 is still deferred.
 - `getBoundingClientRect`/`getClientRects` and a jar-backed `document.cookie`
   are available; full getComputedStyle cascade values remain incremental, as
   do broader Web APIs and complex web application compatibility.
@@ -387,9 +447,10 @@ limits, cleanup and recovery behavior.
 - [x] Tool/REST surface: `repo_open`, `repo_tree`, `repo_list`, `repo_read`,
       `repo_search`, `repo_navigate` at `/browser/repo/*`, with per-session
       history, `source` identification and MCP parity.
+- [x] (working tree) `repo_history` (commit history) at
+      `POST /browser/repo/history` + MCP `repo_history` tool.
 - [x] Local-server tests for the parser, API backend (headers, ETag, error
       mapping) and browser backend (list/read/tree/metadata and link clicks).
-- [ ] `repo_history` (commit history) — deferred.
 - [ ] Model/vision-based folder detection — optional enhancement; DOM anchors
       and the existing vision find/click tools cover current use.
 
@@ -397,32 +458,40 @@ Reference: [REPOSITORIES.md](REPOSITORIES.md).
 
 ## Test status
 
-- 359 automated tests across HTML, DOM, selectors, entities/quirks/templates,
-  foster parenting and foreign-content integration points,
-  CSS (`calc`, `min`/`max`/`clamp`, `@namespace`, `@import`, `@supports`,
-  media queries incl. range syntax), generated content, block/inline/flex/
-  table layout (colspan, rowspan, border-collapse, captions), margin
-  collapsing, percentage heights, backgrounds/radius/borders/z-index/list
-  markers, JavaScript DOM/web APIs/events/timers/promises/fetch/ES modules
-  with import maps/module workers and observers, rendering, networking
-  (compression, cookies, cache, proxy bypass, interception), configuration,
-  decoding and page inspection — plus profiles, persistence (cookies, local
-  storage, IndexedDB with indexes/cursors/key ranges/autoIncrement, disk
-  cache), tabs/navigation, session restore, hit testing, live click/typing
-  dispatch, hover `:hover` styling, trusted events, Tab focus traversal,
-  link/form navigation, contenteditable, scrolling, accessibility and DOM
-  snapshots, REST auth/session isolation, token rotation, rate limiting,
-  audit log, MCP tool discovery/execution and SSE transport, WebSocket
-  commands/events, CSS Grid geometry, SVG/canvas painting
-  (gradients/patterns/text), page WebSockets, Web Workers, modern browser
-  APIs, the vision core/REST/MCP suites (`vision_core_tests`,
-  `vision_api_tests`, `vision_mcp_tests`) plus the OCR/locator/`vision_act`
-  suites (`vision_depth_tests`, `vision_depth_api_tests`; 36 vision tests, 0
-  failed), and stability/security checks
-  for tab limits, idle cleanup,
-  session churn, large documents, proxy-pinned SSRF blocking and crash
-  recovery — all passing (2 ignored).
-- `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` are clean.
+- Targeted suites for the working-tree batch pass (CSS box-shadow/rotate/
+  grid flow; JS `matches`/`closest`, import-map scopes/dynamic maps,
+  `readyState`, worker `fetch`/`importScripts`, WebSocket binary/subprotocols/
+  queue, storage quotas; interaction persistence + session autosave; vision
+  `filtered_ratio`/`ignore_rects`/`ignore_focused`/`success_hint`; CDP registry
+  41/25/5; `repo_history`; bookmarks/downloads; IndexedDB transactions/
+  freshness/`versionchange`/clone codec; Canvas 2D curves/clip/image-data/
+  patterns/shadows; SVG affine/`rx`/`ry`/`use`/`image`/`clipPath`/filters/
+  masks). The parent integrated full test/clippy/fmt run is still pending, so
+  no current total count is claimed (the earlier "359 tests" figure predates
+  this batch). Observer layout/scroll publishing awaits its regression rerun.
+- Earlier suites cover HTML, DOM, selectors, entities/quirks/templates,
+  foster parenting and foreign-content integration points, CSS (`calc`,
+  `min`/`max`/`clamp`, `@namespace`, `@import`, `@supports`, media queries
+  incl. range syntax), generated content, block/inline/flex/table layout
+  (colspan, rowspan, border-collapse, captions), margin collapsing,
+  percentage heights, backgrounds/radius/borders/z-index/list markers,
+  JavaScript DOM/web APIs/events/timers/promises/fetch/ES modules with import
+  maps/module workers and observers, rendering, networking (compression,
+  cookies, cache, proxy bypass, interception), configuration, decoding and
+  page inspection — plus profiles, persistence (cookies, local storage,
+  IndexedDB with indexes/cursors/key ranges/autoIncrement, disk cache),
+  tabs/navigation, session restore, hit testing, live click/typing dispatch,
+  hover `:hover` styling, trusted events, Tab focus traversal, link/form
+  navigation, contenteditable, scrolling, accessibility and DOM snapshots,
+  REST auth/session isolation, token rotation, rate limiting, audit log, MCP
+  tool discovery/execution and SSE transport, WebSocket commands/events, CSS
+  Grid geometry, SVG/canvas painting (gradients/patterns/text), page
+  WebSockets, Web Workers, modern browser APIs, the vision core/REST/MCP
+  suites (`vision_core_tests`, `vision_api_tests`, `vision_mcp_tests`) plus
+  the OCR/locator/`vision_act` suites (`vision_depth_tests`,
+  `vision_depth_api_tests`), and stability/security checks for tab limits,
+  idle cleanup, session churn, large documents, proxy-pinned SSRF blocking
+  and crash recovery.
 - Manual verification against `https://example.com` (fetch, DOM inspection and
   screenshot) and `https://news.ycombinator.com` (HTTPS, HTTP/2, real-world
   markup; table rows/cells now lay out side by side).

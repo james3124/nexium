@@ -15,8 +15,8 @@ pub mod workers;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use boa_engine::builtins::promise::PromiseState;
@@ -54,12 +54,22 @@ pub struct ScriptRunResult {
 pub struct ScriptOptions {
     pub enabled: bool,
     pub user_agent: String,
+    /// Watchdog budget for one host-dispatched script task / page load
+    /// (`Config::javascript_max_runtime_ms`). A zero duration disables
+    /// the host watchdog timeouts in this module (unlimited waits; see
+    /// `watchdog_budget`). `drive_event_loop` retains its pre-existing
+    /// behaviour for a zero budget (its deadline is `now`), so zero is
+    /// not a coherent "wait forever for timers" mode — it only means
+    /// the host stops imposing a channel/load reply deadline.
     pub max_runtime: Duration,
     pub viewport_width: f64,
     pub viewport_height: f64,
     pub local_storage: HashMap<String, String>,
     pub session_storage: HashMap<String, String>,
     pub indexeddb_dir: Option<std::path::PathBuf>,
+    /// Web Storage quota in bytes (`0` = unlimited); mirrors
+    /// `Config::storage_quota_bytes`.
+    pub storage_quota_bytes: usize,
 }
 
 impl Default for ScriptOptions {
@@ -73,6 +83,7 @@ impl Default for ScriptOptions {
             local_storage: HashMap::new(),
             session_storage: HashMap::new(),
             indexeddb_dir: None,
+            storage_quota_bytes: 5 * 1024 * 1024,
         }
     }
 }
@@ -133,63 +144,286 @@ enum SessionCommand {
     Layout {
         rects: HashMap<usize, [f32; 4]>,
         styles: HashMap<usize, HashMap<String, String>>,
+        scroll_x: f64,
+        scroll_y: f64,
     },
+    Scroll {
+        scroll_x: f64,
+        scroll_y: f64,
+    },
+}
+
+/// Grace added to `javascript_max_runtime_ms` for host-side watchdog
+/// waits: `max(250ms, 25% of the budget)`. The grace absorbs thread
+/// scheduling / snapshot-clone latency on a loaded host so a task that
+/// finishes just past its nominal budget is not misclassified as
+/// wedged, while keeping the total bound (`budget + grace`) tight:
+/// e.g. a 2000ms budget waits at most 2500ms, a 200ms budget at most
+/// 450ms.
+fn watchdog_grace(budget: Duration) -> Duration {
+    Duration::from_millis(250).max(budget / 4)
+}
+
+/// Total host-side wait for one script task: `budget + grace`, or
+/// `None` for unlimited when the budget is zero.
+///
+/// Zero semantics (verified before changing this): `0` previously
+/// became `Duration::ZERO` and was consumed only by `drive_event_loop`
+/// (deadline = `now`); script evaluation itself was unbounded (apart
+/// from Boa's loop-iteration limit). There was therefore no coherent
+/// pre-existing meaning for evaluation. Following this codebase's
+/// other `0` limits (`storage_quota_bytes`, heap limit, ...), zero
+/// now means "no host watchdog deadline" for channel/load waits.
+/// `drive_event_loop` is deliberately left unchanged, so it still
+/// treats a zero budget as an immediate timer deadline.
+fn watchdog_budget(budget: Duration) -> Option<Duration> {
+    if budget.is_zero() {
+        None
+    } else {
+        Some(budget.saturating_add(watchdog_grace(budget)))
+    }
+}
+
+fn js_watchdog_timeout_message(max_runtime: Duration) -> String {
+    let waited = watchdog_budget(max_runtime)
+        .map(|budget| budget.as_millis().to_string())
+        .unwrap_or_else(|| "unlimited".to_owned());
+    format!(
+        "script execution timed out (watchdog timeout): exceeded \
+         javascript_max_runtime_ms={}ms after waiting {waited}ms \
+         (budget + grace); script session abandoned",
+        max_runtime.as_millis()
+    )
+}
+
+#[derive(Debug, Clone)]
+struct SessionSnapshotCache {
+    result: ScriptRunResult,
+    document: Document,
+}
+
+#[derive(Debug, Default)]
+struct SessionWatchdogState {
+    /// Canonical timeout error once this session has been declared
+    /// dead. Subsequent calls replay it immediately without touching
+    /// the (possibly wedged) runtime thread.
+    dead_error: Option<String>,
+    /// Last successfully received snapshot, used to answer a timed-out
+    /// `evaluate` in the existing `(Err(...), snapshot)` shape without
+    /// wiping the caller's document with an empty one.
+    last_snapshot: Option<SessionSnapshotCache>,
+}
+
+enum WatchdogRecv<T> {
+    Reply(T),
+    TimedOut,
+    Disconnected,
 }
 
 /// A live JavaScript runtime attached to a loaded page. It keeps event
 /// listeners and timers alive so host interactions can dispatch real events.
+///
+/// Watchdog-and-abandon policy: every host reply wait is bounded by
+/// `watchdog_budget(max_runtime)` (`recv_timeout`), never a bare
+/// blocking `recv()` (except when the budget is zero/unlimited). Boa
+/// contexts cannot be safely killed or joined from another thread, so
+/// on expiry the session is marked dead, its command sender is dropped
+/// (see `mark_dead`), and the wedged `nexium-js` thread is abandoned:
+/// it exits only if (when) the script eventually yields/errors and the
+/// thread loops back to `receiver.recv()` with no senders left. That
+/// leaks at most one thread (plus its context) per wedged session —
+/// bounded by the caller's own session lifetime — instead of hanging
+/// the host forever.
 #[derive(Debug)]
 pub struct ScriptSession {
-    sender: mpsc::Sender<SessionCommand>,
+    sender: Mutex<Option<mpsc::Sender<SessionCommand>>>,
+    max_runtime: Duration,
+    watchdog: Mutex<SessionWatchdogState>,
 }
 
 impl ScriptSession {
+    fn lock_watchdog(&self) -> std::sync::MutexGuard<'_, SessionWatchdogState> {
+        self.watchdog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn command_sender(&self) -> Option<mpsc::Sender<SessionCommand>> {
+        let sender = self
+            .sender
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sender.clone()
+    }
+
+    fn dead_error(&self) -> Option<String> {
+        self.lock_watchdog().dead_error.clone()
+    }
+
+    /// Mark the session dead, drop the command sender so the runtime
+    /// thread can exit as soon as it next blocks on `recv()`, and
+    /// return the canonical (first) timeout message. The reply
+    /// receiver of the timed-out call is dropped by the caller, so a
+    /// late reply from the wedged thread is discarded.
+    fn mark_dead(&self, message: String) -> String {
+        let canonical = {
+            let mut state = self.lock_watchdog();
+            if let Some(existing) = &state.dead_error {
+                return existing.clone();
+            }
+            state.dead_error = Some(message.clone());
+            message
+        };
+        let sender = self
+            .sender
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        drop(sender);
+        canonical
+    }
+
+    fn remember_snapshot(&self, snapshot: &SessionSnapshot) {
+        self.lock_watchdog().last_snapshot = Some(SessionSnapshotCache {
+            result: snapshot.result.clone(),
+            document: snapshot.document.clone(),
+        });
+    }
+
+    fn fallback_snapshot(&self, message: &str) -> SessionSnapshot {
+        let state = self.lock_watchdog();
+        let (mut result, document) = match &state.last_snapshot {
+            Some(cached) => (cached.result.clone(), cached.document.clone()),
+            None => (ScriptRunResult::default(), Document::new()),
+        };
+        if !result.errors.iter().any(|error| error == message) {
+            result.errors.push(message.to_owned());
+        }
+        SessionSnapshot {
+            result,
+            document,
+            prevented: false,
+        }
+    }
+
+    fn recv_with_watchdog<T>(&self, receiver: mpsc::Receiver<T>) -> WatchdogRecv<T> {
+        match watchdog_budget(self.max_runtime) {
+            None => match receiver.recv() {
+                Ok(reply) => WatchdogRecv::Reply(reply),
+                Err(_) => WatchdogRecv::Disconnected,
+            },
+            Some(budget) => match receiver.recv_timeout(budget) {
+                Ok(reply) => WatchdogRecv::Reply(reply),
+                Err(mpsc::RecvTimeoutError::Timeout) => WatchdogRecv::TimedOut,
+                Err(mpsc::RecvTimeoutError::Disconnected) => WatchdogRecv::Disconnected,
+            },
+        }
+    }
+
+    /// Shared reply-wait for the `Option<SessionSnapshot>` methods:
+    /// `None` is their existing "runtime stopped" shape, so a timeout
+    /// (or an already-dead session) is reported as `None` after
+    /// marking the session dead, exactly like a stopped runtime.
+    fn await_snapshot(&self, receiver: mpsc::Receiver<SessionSnapshot>) -> Option<SessionSnapshot> {
+        match self.recv_with_watchdog(receiver) {
+            WatchdogRecv::Reply(snapshot) => {
+                self.remember_snapshot(&snapshot);
+                Some(snapshot)
+            }
+            WatchdogRecv::TimedOut => {
+                let _ = self.mark_dead(js_watchdog_timeout_message(self.max_runtime));
+                None
+            }
+            WatchdogRecv::Disconnected => None,
+        }
+    }
+
     pub(crate) fn dispatch(&self, event: SessionEvent) -> Option<SessionSnapshot> {
+        if self.dead_error().is_some() {
+            return None;
+        }
         let (reply, receiver) = mpsc::channel();
-        self.sender
+        self.command_sender()?
             .send(SessionCommand::Event {
                 event: Box::new(event),
                 reply,
             })
             .ok()?;
-        receiver.recv().ok()
+        self.await_snapshot(receiver)
     }
 
     pub(crate) fn press_key(&self, key: &str) -> Option<SessionSnapshot> {
+        if self.dead_error().is_some() {
+            return None;
+        }
         let (reply, receiver) = mpsc::channel();
-        self.sender
+        self.command_sender()?
             .send(SessionCommand::Key {
                 key: key.to_owned(),
                 reply,
             })
             .ok()?;
-        receiver.recv().ok()
+        self.await_snapshot(receiver)
     }
 
     pub(crate) fn type_text(&self, text: &str) -> Option<SessionSnapshot> {
+        if self.dead_error().is_some() {
+            return None;
+        }
         let (reply, receiver) = mpsc::channel();
-        self.sender
+        self.command_sender()?
             .send(SessionCommand::Text {
                 text: text.to_owned(),
                 reply,
             })
             .ok()?;
-        receiver.recv().ok()
+        self.await_snapshot(receiver)
     }
 
-    /// Publish viewport geometry and computed styles for the DOM bindings.
+    /// Publish viewport geometry and computed styles for the DOM bindings,
+    /// together with the host scroll offset (document-space rects are
+    /// converted to viewport coordinates by subtracting the scroll).
     pub(crate) fn set_layout(
         &self,
         rects: HashMap<usize, [f32; 4]>,
         styles: HashMap<usize, HashMap<String, String>>,
+        scroll_x: f64,
+        scroll_y: f64,
     ) {
-        let _ = self.sender.send(SessionCommand::Layout { rects, styles });
+        if self.dead_error().is_some() {
+            return;
+        }
+        if let Some(sender) = self.command_sender() {
+            let _ = sender.send(SessionCommand::Layout {
+                rects,
+                styles,
+                scroll_x,
+                scroll_y,
+            });
+        }
+    }
+
+    /// Publish a host scroll update without republishing layout rects.
+    /// Rects already stored in the runtime stay valid: they are
+    /// document-space, only the document->viewport conversion changes.
+    pub(crate) fn set_scroll(&self, scroll_x: f64, scroll_y: f64) {
+        if self.dead_error().is_some() {
+            return;
+        }
+        if let Some(sender) = self.command_sender() {
+            let _ = sender.send(SessionCommand::Scroll { scroll_x, scroll_y });
+        }
     }
 
     pub(crate) fn snapshot(&self) -> Option<SessionSnapshot> {
+        if self.dead_error().is_some() {
+            return None;
+        }
         let (reply, receiver) = mpsc::channel();
-        self.sender.send(SessionCommand::Snapshot { reply }).ok()?;
-        receiver.recv().ok()
+        self.command_sender()?
+            .send(SessionCommand::Snapshot { reply })
+            .ok()?;
+        self.await_snapshot(receiver)
     }
 
     pub(crate) fn evaluate(
@@ -199,14 +433,27 @@ impl ScriptSession {
         std::result::Result<serde_json::Value, String>,
         SessionSnapshot,
     )> {
+        if let Some(dead) = self.dead_error() {
+            return Some((Err(dead.clone()), self.fallback_snapshot(&dead)));
+        }
         let (reply, receiver) = mpsc::channel();
-        self.sender
+        self.command_sender()?
             .send(SessionCommand::Evaluate {
                 code: code.to_owned(),
                 reply,
             })
             .ok()?;
-        receiver.recv().ok()
+        match self.recv_with_watchdog(receiver) {
+            WatchdogRecv::Reply((value, snapshot)) => {
+                self.remember_snapshot(&snapshot);
+                Some((value, snapshot))
+            }
+            WatchdogRecv::TimedOut => {
+                let message = self.mark_dead(js_watchdog_timeout_message(self.max_runtime));
+                Some((Err(message.clone()), self.fallback_snapshot(&message)))
+            }
+            WatchdogRecv::Disconnected => None,
+        }
     }
 
     fn start(
@@ -216,6 +463,7 @@ impl ScriptSession {
         client: Option<Arc<HttpClient>>,
         options: ScriptOptions,
     ) -> std::result::Result<(Self, ScriptRunResult, Document), String> {
+        let max_runtime = options.max_runtime;
         let (init_sender, init_receiver) = mpsc::channel();
         let (sender, receiver) = mpsc::channel();
         std::thread::Builder::new()
@@ -244,11 +492,29 @@ impl ScriptSession {
                             drain_ready(&mut context);
                             let _ = reply.send(session_snapshot(&document, executed, false));
                         }
-                        SessionCommand::Layout { rects, styles } => {
+                        SessionCommand::Layout {
+                            rects,
+                            styles,
+                            scroll_x,
+                            scroll_y,
+                        } => {
                             with_state(|state| {
                                 state.layout_rects = rects;
                                 state.computed_styles = styles;
+                                state.scroll_x = scroll_x;
+                                state.scroll_y = scroll_y;
                             });
+                            // Geometry changed: deliver observer entries
+                            // computed from the new rects/scroll now, rather
+                            // than on the next host command.
+                            drain_ready(&mut context);
+                        }
+                        SessionCommand::Scroll { scroll_x, scroll_y } => {
+                            with_state(|state| {
+                                state.scroll_x = scroll_x;
+                                state.scroll_y = scroll_y;
+                            });
+                            drain_ready(&mut context);
                         }
                         SessionCommand::Snapshot { reply } => {
                             drain_ready(&mut context);
@@ -266,9 +532,31 @@ impl ScriptSession {
                 drop(context);
             })
             .map_err(|error| format!("failed to start script runtime: {error}"))?;
-        let (host, document) = init_receiver
-            .recv()
-            .map_err(|_| "script runtime stopped during startup".to_owned())?;
+        // Bound initial script execution (which runs on the spawned
+        // `nexium-js` thread inside `initialize_runtime`) with the same
+        // budget+grace watchdog as later commands. This is also what
+        // bounds the synchronous inline-persistent load path
+        // (`run_page_scripts_inline_persistent` -> `load_html`): that
+        // caller thread blocks here, not inside Boa, so abandoning the
+        // wait is safe. On timeout the local `sender` and
+        // `init_receiver` are dropped as this function returns `Err`;
+        // the runtime thread is abandoned and exits only if its script
+        // eventually yields and it next blocks on `receiver.recv()`
+        // (see the `ScriptSession` watchdog-and-abandon policy).
+        let (host, document) = match watchdog_budget(max_runtime) {
+            Some(budget) => match init_receiver.recv_timeout(budget) {
+                Ok(pair) => pair,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(js_watchdog_timeout_message(max_runtime));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("script runtime stopped during startup".to_owned());
+                }
+            },
+            None => init_receiver
+                .recv()
+                .map_err(|_| "script runtime stopped during startup".to_owned())?,
+        };
         let result = ScriptRunResult {
             console: host.console,
             errors: host.errors,
@@ -277,7 +565,18 @@ impl ScriptSession {
             session_storage: host.session_storage,
             canvases: host.canvases,
         };
-        Ok((Self { sender }, result, document))
+        let session = Self {
+            sender: Mutex::new(Some(sender)),
+            max_runtime,
+            watchdog: Mutex::new(SessionWatchdogState {
+                dead_error: None,
+                last_snapshot: Some(SessionSnapshotCache {
+                    result: result.clone(),
+                    document: document.clone(),
+                }),
+            }),
+        };
+        Ok((session, result, document))
     }
 }
 
@@ -325,11 +624,37 @@ pub(crate) struct Timer {
     pub kind: TimerKind,
 }
 
+/// One entry in the per-document History API stack: the structured-clone
+/// state passed to `pushState`/`replaceState` (JSON-compatible, converted
+/// via `indexeddb::js_to_json`) plus the serialized entry URL.
+#[derive(Clone, Debug)]
+pub(crate) struct HistoryEntryState {
+    pub state: serde_json::Value,
+    pub url: String,
+}
+
 pub(crate) struct JsState {
     pub document: Rc<RefCell<Document>>,
     pub base_url: Url,
+    /// Per-document history stack (History API). Seeded with one entry for
+    /// the initial document URL and `null` state; `history_index` points at
+    /// the current entry. `base_url` is kept in sync with the current
+    /// entry's URL on every traversal/`pushState`/`replaceState`/same-
+    /// document location navigation, so relative resolution (fetch,
+    /// dynamic import, script/module loads) always uses the live URL.
+    /// The stack lives in `JsState`, so it persists across snapshot/restore
+    /// within the same persistent runtime with no format change. Cross-
+    /// document browser tab-history sync is owned by the browser layer.
+    pub history_stack: Vec<HistoryEntryState>,
+    pub history_index: usize,
     pub layout_rects: HashMap<usize, [f32; 4]>,
     pub computed_styles: HashMap<usize, HashMap<String, String>>,
+    /// Host scroll offset in CSS pixels. Seeded `0.0` and updated by
+    /// `SessionCommand::Layout`/`Scroll` publishes from `PageSession`;
+    /// published layout rects are document-space and observers subtract
+    /// this to obtain viewport coordinates.
+    pub scroll_x: f64,
+    pub scroll_y: f64,
     pub node_cache: Option<JsObject>,
     pub function_store: Option<JsObject>,
     pub next_function_slot: u32,
@@ -343,6 +668,8 @@ pub(crate) struct JsState {
     pub start_time: Instant,
     pub local_storage: HashMap<String, String>,
     pub session_storage: HashMap<String, String>,
+    pub storage_quota_bytes: usize,
+    pub ready_state: String,
     pub executed_scripts: HashSet<usize>,
     pub observers: HashMap<u64, observers::ObserverState>,
     pub next_observer_id: u64,
@@ -366,6 +693,8 @@ pub(crate) struct JsState {
     pub worker_event_rx: Option<mpsc::Receiver<workers::WorkerEvent>>,
     pub worker_store: Option<JsObject>,
     pub worker_next_id: u64,
+    pub network_tasks: Vec<fetch::NetworkTask>,
+    pub next_network_id: u64,
 }
 
 thread_local! {
@@ -461,16 +790,28 @@ pub async fn run_page_scripts(
     let sources = load_script_sources(url, document, client.clone(), &mut result.errors).await;
     let base = url.clone();
     let options = options.clone();
+    let max_runtime = options.max_runtime;
     let document_owned = std::mem::take(document);
     let task = tokio::task::spawn_blocking(move || {
         let mut document_owned = document_owned;
         let host = run_sources(base, &mut document_owned, sources, client, &options);
         (document_owned, host)
-    })
-    .await;
+    });
+    // Watchdog-and-abandon (see `ScriptSession`): bound the blocking
+    // task by budget+grace with `tokio::time::timeout`, mirroring the
+    // WebSocket connect timeout in `websockets.rs`. Dropping the
+    // timed-out `JoinHandle` does not stop the blocking thread — it is
+    // abandoned and finishes (or not) on its own; at most one blocking
+    // thread per wedged load leaks. The Owned document held by that
+    // thread cannot be recovered, so expiry uses the existing panic
+    // fallback shape below (empty document + recorded error).
+    let task = match watchdog_budget(max_runtime) {
+        Some(budget) => tokio::time::timeout(budget, task).await,
+        None => Ok(task.await),
+    };
 
     match task {
-        Ok((document_owned, host)) => {
+        Ok(Ok((document_owned, host))) => {
             *document = document_owned;
             result.console = host.console;
             result.errors.extend(host.errors);
@@ -479,11 +820,18 @@ pub async fn run_page_scripts(
             result.session_storage = host.session_storage;
             result.canvases = host.canvases;
         }
-        Err(error) => {
+        Ok(Err(error)) => {
             *document = Document::new();
             result
                 .errors
                 .push(format!("script execution thread failed: {error}"));
+        }
+        Err(_elapsed) => {
+            *document = Document::new();
+            result.errors.push(format!(
+                "script execution thread failed: {}",
+                js_watchdog_timeout_message(max_runtime)
+            ));
         }
     }
     result
@@ -504,13 +852,25 @@ pub async fn run_page_scripts_persistent(
     let sources = load_script_sources(url, document, client.clone(), &mut result.errors).await;
     let base = url.clone();
     let options = options.clone();
+    let max_runtime = options.max_runtime;
     let document_owned = std::mem::take(document);
     let task = tokio::task::spawn_blocking(move || {
         ScriptSession::start(base, document_owned, sources, client, options)
-    })
-    .await;
+    });
+    // Watchdog-and-abandon (see `ScriptSession`): bound the blocking
+    // startup by budget+grace. `ScriptSession::start` applies the same
+    // bound to its internal init channel, so either layer may win the
+    // race; both produce the timeout message. On outer expiry the
+    // blocking thread (and the `nexium-js` thread it spawned) are
+    // abandoned — they exit only if the script eventually yields —
+    // and the owned document is unrecoverable, hence the existing
+    // empty-document fallback shape.
+    let task = match watchdog_budget(max_runtime) {
+        Some(budget) => tokio::time::timeout(budget, task).await,
+        None => Ok(task.await),
+    };
     match task {
-        Ok(Ok((session, host, document_owned))) => {
+        Ok(Ok(Ok((session, host, document_owned)))) => {
             *document = document_owned;
             result.console = host.console;
             result.errors.extend(host.errors);
@@ -520,18 +880,26 @@ pub async fn run_page_scripts_persistent(
             result.canvases = host.canvases;
             (result, Some(session))
         }
-        Ok(Err(error)) => {
+        Ok(Ok(Err(error))) => {
             *document = Document::new();
             result
                 .errors
                 .push(format!("script runtime failed: {error}"));
             (result, None)
         }
-        Err(error) => {
+        Ok(Err(error)) => {
             *document = Document::new();
             result
                 .errors
                 .push(format!("script execution thread failed: {error}"));
+            (result, None)
+        }
+        Err(_elapsed) => {
+            *document = Document::new();
+            result.errors.push(format!(
+                "script execution thread failed: {}",
+                js_watchdog_timeout_message(max_runtime)
+            ));
             (result, None)
         }
     }
@@ -570,6 +938,28 @@ async fn load_script_sources(
                 };
                 match client.fetch(request).await {
                     Ok(response) if response.status.is_success() => {
+                        // External module scripts must carry a JavaScript
+                        // MIME type and, when cross-origin to the page,
+                        // pass the CORS check (same-origin is exempt).
+                        // Classic scripts keep their historical ungated
+                        // loading. `data:` targets are not fetched here.
+                        if module && matches!(target.scheme(), "http" | "https") {
+                            if !fetch::is_javascript_mime(response.mime_type().as_deref()) {
+                                errors.push(format!(
+                                    "{target}: MIME type `{}` is not a JavaScript \
+                                     MIME type (module scripts require a JavaScript \
+                                     MIME type)",
+                                    response.mime_type().as_deref().unwrap_or("<missing>")
+                                ));
+                                continue;
+                            }
+                            if let Err(error) =
+                                fetch::check_cors_response(url, &response.url, false, &response)
+                            {
+                                errors.push(format!("{target}: {error}"));
+                                continue;
+                            }
+                        }
                         let charset = response.charset();
                         let code = decode_script(&response.body, charset.as_deref());
                         sources.push(ScriptSource {
@@ -591,6 +981,20 @@ async fn load_script_sources(
 }
 
 /// Execute only inline scripts (no network access), used for offline pages.
+///
+/// This synchronous API cannot be timed out from within the calling
+/// thread: Boa evaluation is a synchronous call with no safe
+/// interruption point, and unwinding another thread's stack / dropping
+/// its `Context` from the host thread would be unsound. It is
+/// therefore bounded the watchdog-and-abandon way instead: when a
+/// finite budget is configured, execution moves to a detached worker
+/// thread and the caller waits on a reply channel with
+/// `recv_timeout(budget + grace)` (the same policy as
+/// `ScriptSession`). On expiry the worker thread is abandoned — it
+/// exits only if its script eventually yields/errors — the owned
+/// document is unrecoverable, and the existing empty-document +
+/// recorded-error fallback is returned. With a zero (unlimited)
+/// budget the historical direct-on-caller-thread execution is kept.
 pub fn run_page_scripts_inline(
     url: &Url,
     document: &mut Document,
@@ -601,17 +1005,78 @@ pub fn run_page_scripts_inline(
         return result;
     }
     let sources = inline_script_sources(url, document, &mut result.errors);
-    let host = run_sources(url.clone(), document, sources, None, options);
-    result.console = host.console;
-    result.errors.extend(host.errors);
-    result.executed_scripts = host.executed_scripts;
-    result.local_storage = host.local_storage;
-    result.session_storage = host.session_storage;
-    result.canvases = host.canvases;
+    let Some(budget) = watchdog_budget(options.max_runtime) else {
+        let host = run_sources(url.clone(), document, sources, None, options);
+        result.console = host.console;
+        result.errors.extend(host.errors);
+        result.executed_scripts = host.executed_scripts;
+        result.local_storage = host.local_storage;
+        result.session_storage = host.session_storage;
+        result.canvases = host.canvases;
+        return result;
+    };
+    let max_runtime = options.max_runtime;
+    let url_owned = url.clone();
+    let options_owned = options.clone();
+    let mut document_owned = std::mem::take(document);
+    let (reply_sender, reply_receiver) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("nexium-js-inline".to_owned())
+        .spawn(move || {
+            let host = run_sources(
+                url_owned,
+                &mut document_owned,
+                sources,
+                None,
+                &options_owned,
+            );
+            let _ = reply_sender.send((document_owned, host));
+        });
+    match spawned {
+        Err(error) => {
+            *document = Document::new();
+            result
+                .errors
+                .push(format!("script execution thread failed: {error}"));
+        }
+        Ok(_) => match reply_receiver.recv_timeout(budget) {
+            Ok((document_owned, host)) => {
+                *document = document_owned;
+                result.console = host.console;
+                result.errors.extend(host.errors);
+                result.executed_scripts = host.executed_scripts;
+                result.local_storage = host.local_storage;
+                result.session_storage = host.session_storage;
+                result.canvases = host.canvases;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                *document = Document::new();
+                result.errors.push(format!(
+                    "script execution thread failed: {}",
+                    js_watchdog_timeout_message(max_runtime)
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                *document = Document::new();
+                result
+                    .errors
+                    .push("script execution thread failed: script thread stopped".to_owned());
+            }
+        },
+    }
     result
 }
 
 /// Start a persistent inline-only script runtime for offline pages.
+///
+/// Although this runs on the caller thread, it cannot hang there on a
+/// busy-looping page script (given a finite budget): `ScriptSession`
+/// executes page scripts on its own `nexium-js` thread and this
+/// function's wait for startup is bounded by the init-channel watchdog
+/// in `ScriptSession::start`. On expiry `start` returns the timeout
+/// error and the existing match below applies the empty-document
+/// fallback; the wedged runtime thread is abandoned (see
+/// `ScriptSession`).
 pub fn run_page_scripts_inline_persistent(
     url: &Url,
     document: &mut Document,
@@ -764,8 +1229,15 @@ fn initialize_runtime(
     let state = JsState {
         document: Rc::clone(&document_rc),
         base_url: base_url.clone(),
+        history_stack: vec![HistoryEntryState {
+            state: serde_json::Value::Null,
+            url: base_url.as_str().to_owned(),
+        }],
+        history_index: 0,
         layout_rects: HashMap::new(),
         computed_styles: HashMap::new(),
+        scroll_x: 0.0,
+        scroll_y: 0.0,
         node_cache: None,
         function_store: None,
         next_function_slot: 0,
@@ -779,6 +1251,8 @@ fn initialize_runtime(
         start_time: Instant::now(),
         local_storage: options.local_storage.clone(),
         session_storage: options.session_storage.clone(),
+        storage_quota_bytes: options.storage_quota_bytes,
+        ready_state: "loading".to_owned(),
         executed_scripts: HashSet::new(),
         observers: HashMap::new(),
         next_observer_id: 1,
@@ -802,6 +1276,8 @@ fn initialize_runtime(
         worker_event_rx: None,
         worker_store: None,
         worker_next_id: 1,
+        network_tasks: Vec::new(),
+        next_network_id: 1,
     };
     STATE.with(|cell| {
         *cell.borrow_mut() = Some(state);
@@ -814,12 +1290,20 @@ fn initialize_runtime(
     context
         .runtime_limits_mut()
         .set_loop_iteration_limit(10_000_000);
+    // Explicitly pin Boa's default recursion limit (512 in
+    // `boa_engine::vm::RuntimeLimits::default`) so function-recursion
+    // depth errors deterministically instead of depending on a future
+    // Boa default change or host stack size. The wall-clock watchdog
+    // above remains the termination mechanism for loops that never
+    // reach either limit.
+    context.runtime_limits_mut().set_recursion_limit(512);
     let mut executed = 0usize;
 
     if let Err(error) = install_globals(&mut context, &base_url, options) {
         with_state(|state| state.errors.push(format!("runtime setup: {error}")));
     }
 
+    with_state(|state| state.ready_state = "loading".to_owned());
     for source in &sources {
         executed += 1;
         if let Some(error) = evaluate_script(source, &mut context) {
@@ -829,10 +1313,19 @@ fn initialize_runtime(
 
     let _ = context.run_jobs();
     observers::flush(&mut context);
+    // Spec ordering: `readystatechange` for the new state fires before
+    // `DOMContentLoaded` (interactive) and before `load` (complete).
+    // readyState is updated first so handlers observe the new value,
+    // and dispatch follows the existing document-lifecycle convention
+    // (`events::dispatch_named_with_context` on the document node).
+    with_state(|state| state.ready_state = "interactive".to_owned());
+    events::dispatch_named_with_context(dom::document_node(), "readystatechange", &mut context);
     events::dispatch_named_with_context(dom::document_node(), "DOMContentLoaded", &mut context);
     let _ = context.run_jobs();
     observers::flush(&mut context);
     drive_event_loop(&mut context);
+    with_state(|state| state.ready_state = "complete".to_owned());
+    events::dispatch_named_with_context(dom::document_node(), "readystatechange", &mut context);
     events::dispatch_named_with_context(dom::document_node(), "load", &mut context);
     let _ = context.run_jobs();
     observers::flush(&mut context);
@@ -1360,59 +1853,77 @@ fn install_navigator(context: &mut Context, options: &ScriptOptions) -> JsResult
 }
 
 fn install_location(context: &mut Context, base_url: &Url) -> JsResult<()> {
+    // Base-URL sync: the runtime state is seeded with the initial document
+    // URL in `initialize_runtime`; defensively (re)seed an empty history
+    // stack from the install-time base URL here and keep `base_url` aligned
+    // with it. After install, `JsState.base_url` is the single live current
+    // URL: every history/location mutation in `webapi` updates it, and the
+    // accessors below read it, so `location.*`, `document.URL`, relative
+    // `fetch`/module resolution never observe a stale snapshot.
+    with_state(|state| {
+        if state.history_stack.is_empty() {
+            state.history_stack.push(HistoryEntryState {
+                state: serde_json::Value::Null,
+                url: base_url.as_str().to_owned(),
+            });
+            state.history_index = 0;
+            state.base_url = base_url.clone();
+        }
+    });
+    let realm = context.realm().clone();
     let mut location = ObjectInitializer::new(context);
-    location.property(
-        JsString::from("href"),
-        js_string_value(base_url.as_str()),
-        Attribute::all(),
-    );
-    location.property(
-        JsString::from("protocol"),
-        js_string_value(&format!("{}:", base_url.scheme())),
-        Attribute::all(),
-    );
-    location.property(
-        JsString::from("host"),
-        js_string_value(base_url.host_str().unwrap_or("")),
-        Attribute::all(),
-    );
-    location.property(
-        JsString::from("hostname"),
-        js_string_value(base_url.host_str().unwrap_or("")),
-        Attribute::all(),
-    );
-    location.property(
-        JsString::from("pathname"),
-        js_string_value(base_url.path()),
-        Attribute::all(),
-    );
-    location.property(
-        JsString::from("search"),
-        js_string_value(
-            base_url
-                .query()
-                .map(|query| format!("?{query}"))
-                .as_deref()
-                .unwrap_or(""),
+    let accessors: [(
+        &str,
+        boa_engine::native_function::NativeFunctionPointer,
+        Option<boa_engine::native_function::NativeFunctionPointer>,
+    ); 9] = [
+        (
+            "href",
+            webapi::js_location_get_href,
+            Some(webapi::js_location_set_href),
         ),
-        Attribute::all(),
-    );
-    location.property(
-        JsString::from("hash"),
-        js_string_value(
-            base_url
-                .fragment()
-                .map(|fragment| format!("#{fragment}"))
-                .as_deref()
-                .unwrap_or(""),
+        ("protocol", webapi::js_location_get_protocol, None),
+        ("host", webapi::js_location_get_host, None),
+        ("hostname", webapi::js_location_get_hostname, None),
+        ("port", webapi::js_location_get_port, None),
+        (
+            "pathname",
+            webapi::js_location_get_pathname,
+            Some(webapi::js_location_set_pathname),
         ),
-        Attribute::all(),
-    );
-    location.property(
-        JsString::from("origin"),
-        js_string_value(&base_url.origin().ascii_serialization()),
-        Attribute::all(),
-    );
+        (
+            "search",
+            webapi::js_location_get_search,
+            Some(webapi::js_location_set_search),
+        ),
+        (
+            "hash",
+            webapi::js_location_get_hash,
+            Some(webapi::js_location_set_hash),
+        ),
+        ("origin", webapi::js_location_get_origin, None),
+    ];
+    for (name, get, set) in accessors {
+        location.accessor(
+            JsString::from(name),
+            Some(NativeFunction::from_fn_ptr(get).to_js_function(&realm)),
+            set.map(|setter| NativeFunction::from_fn_ptr(setter).to_js_function(&realm)),
+            Attribute::all(),
+        );
+    }
+    let location_methods: [(&str, boa_engine::native_function::NativeFunctionPointer); 4] = [
+        ("assign", webapi::js_location_assign),
+        ("replace", webapi::js_location_replace),
+        ("reload", webapi::js_location_reload),
+        ("toString", webapi::js_location_to_string),
+    ];
+    for (name, function) in location_methods {
+        location.property(
+            JsString::from(name),
+            NativeFunction::from_fn_ptr(function).to_js_function(&realm),
+            Attribute::all(),
+        );
+    }
     let location = location.build();
     context.register_global_property(JsString::from("location"), location, Attribute::all())
 }
@@ -1614,7 +2125,20 @@ fn drive_event_loop(context: &mut Context) {
         if workers::process_events(context) {
             continue;
         }
+        if fetch::process_network_tasks(context) {
+            continue;
+        }
         let Some(timer) = next_pending_timer() else {
+            // No timers left, but in-flight fetch/XHR tasks still own the
+            // loop: wait (briefly) for their completions until the deadline
+            // instead of dropping their promises unresolved.
+            if fetch::has_pending_network_tasks() {
+                if Instant::now() > deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
             break;
         };
         let due = timer.1;
@@ -1624,7 +2148,13 @@ fn drive_event_loop(context: &mut Context) {
         }
         if due > now {
             let wait = due - now;
-            std::thread::sleep(wait.min(Duration::from_millis(50)));
+            // Poll network completions promptly while tasks are in flight.
+            let cap = if fetch::has_pending_network_tasks() {
+                Duration::from_millis(2)
+            } else {
+                Duration::from_millis(50)
+            };
+            std::thread::sleep(wait.min(cap));
             continue;
         }
         iterations += 1;
@@ -1651,6 +2181,9 @@ fn drain_ready(context: &mut Context) {
             continue;
         }
         if workers::process_events(context) {
+            continue;
+        }
+        if fetch::process_network_tasks(context) {
             continue;
         }
         let Some(timer) = next_pending_timer() else {

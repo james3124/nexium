@@ -2,6 +2,7 @@
 
 mod bidi;
 mod cdp;
+pub(crate) mod cdp_registry;
 mod hardening;
 pub mod routes;
 pub mod service;

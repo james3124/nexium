@@ -22,6 +22,10 @@ data_dir = "nexium-data"
 # Persistent storage can be disabled; the browser still works in memory.
 storage_enabled = true
 
+# Per-storage-area quota for localStorage/sessionStorage in bytes (UTF-16
+# code units x 2). Writes exceeding it fail with QuotaExceededError; 0 disables.
+storage_quota_bytes = 5242880
+
 # In-memory cookie jar shared by requests and pages.
 cookies_enabled = true
 
@@ -38,6 +42,11 @@ block_private_networks = false
 # JavaScript execution during page load.
 javascript_enabled = true
 javascript_max_runtime_ms = 2000
+# JavaScript engine: "boa" (default) or "v8" (requires the `v8` Cargo
+# feature; falls back to "boa" when the feature/target is unavailable).
+javascript_engine = "boa"
+# V8 per-isolate heap limit in MiB; 0 = V8 default. Ignored by Boa.
+javascript_heap_limit_mb = 0
 
 # Optional HTTP proxy for outbound requests (HTTP CONNECT tunneling).
 # proxy = "http://127.0.0.1:8080"

@@ -24,7 +24,7 @@ use crate::intelligence::{
     OcrBackend, RepoBackend, RepoEntry, RepoError, RepoKind, RepoRef, VisualIndex,
 };
 use crate::interaction::MouseButton;
-use crate::networking::NetworkEvent;
+use crate::networking::{NetworkEvent, parse_url};
 use crate::rendering::{RenderOptions, RenderedPage, screenshots};
 use crate::storage::{read_locked, write_atomic};
 use crate::utils::NxError;
@@ -308,6 +308,13 @@ pub struct VisionActOptions {
     pub threshold: Option<u8>,
     /// Minimum changed pixels before a region is reported.
     pub min_pixels: Option<u64>,
+    /// Viewport-space rectangles whose pixels are excluded from the diff
+    /// (for example a blinking caret or a known animation). Excluded pixels
+    /// count towards the raw `ratio` but not `filtered_ratio`/`changed_regions`.
+    pub ignore_rects: Option<Vec<ScreenshotClip>>,
+    /// Also exclude the focused element's rectangle (from either capture)
+    /// from the diff. Defaults to `false`.
+    pub ignore_focused: Option<bool>,
     /// Element locator: `heuristic`/`default` (default) or another registered name.
     pub locator: Option<String>,
     /// Maximum locate/auto-scroll attempts. Defaults to `2`.
@@ -322,6 +329,13 @@ pub struct VisionActOptions {
 pub struct VisionCompareOptions {
     pub threshold: Option<u8>,
     pub min_pixels: Option<u64>,
+    /// Viewport-space rectangles whose pixels are excluded from the diff
+    /// (for example a blinking caret or a known animation). Excluded pixels
+    /// count towards the raw `ratio` but not `filtered_ratio`/`changed_regions`.
+    pub ignore_rects: Option<Vec<ScreenshotClip>>,
+    /// Also exclude the focused element's rectangle (from either capture)
+    /// from the diff. Defaults to `false`.
+    pub ignore_focused: Option<bool>,
     pub save_artifacts: Option<bool>,
     pub session_id: Option<String>,
 }
@@ -360,6 +374,15 @@ pub struct RepoReadOptions {
     pub path: Option<String>,
     pub start_line: Option<usize>,
     pub max_lines: Option<usize>,
+    pub session_id: Option<String>,
+}
+
+/// Options for `repo_history`: recent commits, optionally filtered to a path.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct RepoHistoryOptions {
+    pub path: Option<String>,
+    pub limit: Option<usize>,
     pub session_id: Option<String>,
 }
 
@@ -408,6 +431,64 @@ pub struct TabsTargetOptions {
 #[serde(default)]
 pub struct SessionOptions {
     pub name: Option<String>,
+    pub session_id: Option<String>,
+}
+
+/// Options for `bookmarks_add`. Re-adding an existing URL replaces its
+/// title/tags and keeps the original `created_ms` (see profile storage).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct BookmarkAddOptions {
+    pub url: String,
+    pub title: Option<String>,
+    pub tags: Vec<String>,
+    pub session_id: Option<String>,
+}
+
+/// Options for `bookmarks_list`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct BookmarkListOptions {
+    pub session_id: Option<String>,
+}
+
+/// Options for `bookmarks_remove`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct BookmarkRemoveOptions {
+    pub url: String,
+    pub session_id: Option<String>,
+}
+
+/// Options for `downloads_add`. `filename` is optional; when absent the
+/// name comes from `Content-Disposition`, then the URL path.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DownloadAddOptions {
+    pub url: String,
+    pub filename: Option<String>,
+    pub session_id: Option<String>,
+}
+
+/// Options for `downloads_list`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DownloadListOptions {
+    pub session_id: Option<String>,
+}
+
+/// Options for `downloads_remove` (by entry ID).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DownloadRemoveOptions {
+    pub id: String,
+    pub session_id: Option<String>,
+}
+
+/// Options for `downloads_clear`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DownloadClearOptions {
     pub session_id: Option<String>,
 }
 
@@ -2332,17 +2413,17 @@ impl ApiService {
 
         if verify {
             let (_, after) = self.vision_capture(auth, Some(&entry.id), false).await?;
-            let mut comparison =
-                compare_images(&capture.image(), &after.image(), threshold, min_pixels);
-            let (text_added, text_removed) = capture.index().text_diff(&after.index());
-            comparison.text_added = text_added;
-            comparison.text_removed = text_removed;
-            let success_hint = comparison.ratio > threshold as f32
-                || !comparison.text_added.is_empty()
-                || !comparison.text_removed.is_empty();
-            let mut verification = vision_json(comparison)?;
-            verification["success_hint"] = json!(success_hint);
-            data["verification"] = verification;
+            let ignore_rects = vision_ignore_rects(
+                options.ignore_rects.as_deref(),
+                options.ignore_focused.unwrap_or(false),
+                &[&capture, &after],
+            );
+            // `success_hint` is derived inside from the filtered pixel
+            // count (kept regions vs `min_pixels`) or a text change; the
+            // raw 0..=1 ratio must never be compared to the 0..=255
+            // per-channel threshold.
+            data["verification"] =
+                vision_comparison_json(&capture, &after, threshold, min_pixels, &ignore_rects)?;
         }
         Ok(data)
     }
@@ -2360,20 +2441,19 @@ impl ApiService {
         // once so queued DOM work from the previous command can settle.
         tokio::task::yield_now().await;
         let (_, after) = self.vision_capture(auth, Some(&entry.id), false).await?;
-        let mut comparison = compare_images(
-            &before.image(),
-            &after.image(),
-            options
-                .threshold
-                .unwrap_or(self.config.vision_diff_threshold),
-            options
-                .min_pixels
-                .unwrap_or(self.config.vision_min_diff_pixels),
+        let threshold = options
+            .threshold
+            .unwrap_or(self.config.vision_diff_threshold);
+        let min_pixels = options
+            .min_pixels
+            .unwrap_or(self.config.vision_min_diff_pixels);
+        let ignore_rects = vision_ignore_rects(
+            options.ignore_rects.as_deref(),
+            options.ignore_focused.unwrap_or(false),
+            &[&before, &after],
         );
-        let (text_added, text_removed) = before.index().text_diff(&after.index());
-        comparison.text_added = text_added;
-        comparison.text_removed = text_removed;
-        let mut data = vision_json(comparison)?;
+        let mut data =
+            vision_comparison_json(&before, &after, threshold, min_pixels, &ignore_rects)?;
         if options
             .save_artifacts
             .unwrap_or(self.config.vision_save_artifacts)
@@ -2607,6 +2687,34 @@ impl ApiService {
         Ok(data)
     }
 
+    /// Recent commits for the open repository, optionally filtered to a path.
+    pub async fn repo_history(
+        &self,
+        auth: &AuthContext,
+        id: Option<&str>,
+        options: RepoHistoryOptions,
+    ) -> ApiResult<Value> {
+        let nav = self.repo_nav_get(auth, id)?;
+        let backend = self.repo_backend(Some(nav.backend))?;
+        let limit = options.limit.unwrap_or(20).clamp(1, 100);
+        let path = options
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty());
+        let rf = match path {
+            Some(path) => nav.rf.at_path(path).map_err(Self::repo_error)?,
+            None => nav.rf.clone(),
+        };
+        let commits = backend
+            .history(&rf, path, limit)
+            .await
+            .map_err(Self::repo_error)?;
+        let mut data = Self::repo_envelope(&rf, "history", backend.name());
+        Self::repo_merge(&mut data, json!({ "commits": commits }));
+        Ok(data)
+    }
+
     /// Substring search over the repository's flat tree (names and paths).
     pub async fn repo_search(
         &self,
@@ -2823,6 +2931,164 @@ impl ApiService {
             "page": page_summary(&browser),
             "tabs": tabs_data(&browser),
         }))
+    }
+
+    /// Add (or update, by URL) a bookmark on the resolved session's browser.
+    /// Response shape: `{ "bookmark": {...}, "bookmarks": [...] }` where
+    /// `bookmarks` is the refreshed full list. Empty/whitespace URLs are
+    /// rejected with `bad_request` before the session is resolved.
+    pub async fn bookmarks_add(
+        &self,
+        auth: &AuthContext,
+        id: Option<&str>,
+        options: BookmarkAddOptions,
+    ) -> ApiResult<Value> {
+        let url = options.url.trim();
+        if url.is_empty() {
+            return Err(ApiError::bad_request("url must not be empty"));
+        }
+        let entry = self.resolve(auth, id).await?;
+        let mut browser = entry.browser.lock().await;
+        let bookmark = browser.add_bookmark(url, options.title.as_deref(), &options.tags)?;
+        let bookmarks = browser.bookmarks();
+        self.emit(
+            "bookmark_added",
+            Some(&entry.id),
+            json!({ "url": url, "bookmark": bookmark }),
+        );
+        Ok(json!({ "bookmark": bookmark, "bookmarks": bookmarks }))
+    }
+
+    /// List bookmarks on the resolved session's browser.
+    /// Response shape: `{ "bookmarks": [...] }`.
+    pub async fn bookmarks_list(
+        &self,
+        auth: &AuthContext,
+        id: Option<&str>,
+        _options: BookmarkListOptions,
+    ) -> ApiResult<Value> {
+        let entry = self.resolve(auth, id).await?;
+        let browser = entry.browser.lock().await;
+        Ok(json!({ "bookmarks": browser.bookmarks() }))
+    }
+
+    /// Remove a bookmark by URL from the resolved session's browser.
+    /// Response shape: `{ "removed": bool, "bookmarks": [...] }` where
+    /// `bookmarks` is the refreshed full list. Empty/whitespace URLs are
+    /// rejected with `bad_request` before the session is resolved.
+    pub async fn bookmarks_remove(
+        &self,
+        auth: &AuthContext,
+        id: Option<&str>,
+        options: BookmarkRemoveOptions,
+    ) -> ApiResult<Value> {
+        let url = options.url.trim();
+        if url.is_empty() {
+            return Err(ApiError::bad_request("url must not be empty"));
+        }
+        let entry = self.resolve(auth, id).await?;
+        let mut browser = entry.browser.lock().await;
+        let removed = browser.remove_bookmark(url);
+        let bookmarks = browser.bookmarks();
+        self.emit(
+            "bookmark_removed",
+            Some(&entry.id),
+            json!({ "url": url, "removed": removed }),
+        );
+        Ok(json!({ "removed": removed, "bookmarks": bookmarks }))
+    }
+
+    /// Download a URL on the resolved session's browser and record it in
+    /// the download queue. Response shape:
+    /// `{ "download": {...}, "downloads": [...] }` where `downloads` is
+    /// the refreshed full list. Empty/whitespace or unparseable URLs are
+    /// rejected with `bad_request` before the session is resolved;
+    /// non-2xx responses fail without recording an entry.
+    pub async fn downloads_add(
+        &self,
+        auth: &AuthContext,
+        id: Option<&str>,
+        options: DownloadAddOptions,
+    ) -> ApiResult<Value> {
+        let url = options.url.trim();
+        if url.is_empty() {
+            return Err(ApiError::bad_request("url must not be empty"));
+        }
+        if let Err(error) = parse_url(url) {
+            return Err(ApiError::bad_request(error.to_string()));
+        }
+        let entry = self.resolve(auth, id).await?;
+        let mut browser = entry.browser.lock().await;
+        let download = browser
+            .download_url(url, options.filename.as_deref())
+            .await?;
+        let downloads = browser.downloads();
+        self.emit(
+            "download_added",
+            Some(&entry.id),
+            json!({ "url": url, "download": download }),
+        );
+        Ok(json!({ "download": download, "downloads": downloads }))
+    }
+
+    /// List downloads on the resolved session's browser.
+    /// Response shape: `{ "downloads": [...] }`.
+    pub async fn downloads_list(
+        &self,
+        auth: &AuthContext,
+        id: Option<&str>,
+        _options: DownloadListOptions,
+    ) -> ApiResult<Value> {
+        let entry = self.resolve(auth, id).await?;
+        let browser = entry.browser.lock().await;
+        Ok(json!({ "downloads": browser.downloads() }))
+    }
+
+    /// Remove a download by entry ID from the resolved session's browser
+    /// (also deletes its file/bytes best-effort). Response shape:
+    /// `{ "removed": bool, "downloads": [...] }` where `downloads` is the
+    /// refreshed full list. Empty/whitespace IDs are rejected with
+    /// `bad_request` before the session is resolved.
+    pub async fn downloads_remove(
+        &self,
+        auth: &AuthContext,
+        id: Option<&str>,
+        options: DownloadRemoveOptions,
+    ) -> ApiResult<Value> {
+        let download_id = options.id.trim();
+        if download_id.is_empty() {
+            return Err(ApiError::bad_request("id must not be empty"));
+        }
+        let entry = self.resolve(auth, id).await?;
+        let mut browser = entry.browser.lock().await;
+        let removed = browser.remove_download(download_id);
+        let downloads = browser.downloads();
+        self.emit(
+            "download_removed",
+            Some(&entry.id),
+            json!({ "id": download_id, "removed": removed }),
+        );
+        Ok(json!({ "removed": removed, "downloads": downloads }))
+    }
+
+    /// Clear the download queue on the resolved session's browser.
+    /// Response shape: `{ "downloads": [] }`.
+    pub async fn downloads_clear(
+        &self,
+        auth: &AuthContext,
+        id: Option<&str>,
+        _options: DownloadClearOptions,
+    ) -> ApiResult<Value> {
+        let entry = self.resolve(auth, id).await?;
+        let mut browser = entry.browser.lock().await;
+        browser.clear_downloads()?;
+        let downloads = browser.downloads();
+        self.emit(
+            "downloads_cleared",
+            Some(&entry.id),
+            json!({ "downloads": downloads }),
+        );
+        Ok(json!({ "downloads": downloads }))
     }
 
     /// Save a session's browser state and record its API identity so it can be
@@ -3535,6 +3801,131 @@ fn png_filter(value: Option<&str>) -> FilterType {
 
 fn vision_json<T: Serialize>(value: T) -> ApiResult<Value> {
     serde_json::to_value(value).map_err(|error| ApiError::internal(error.to_string()))
+}
+
+/// Build the comparison payload shared by `vision_act` verification and
+/// `vision_compare`. The shape matches what `VisualComparison` serializes
+/// (`ratio`, `changed_regions`, `text_added`, `text_removed`) plus
+/// `filtered_ratio` and `success_hint`:
+///
+/// * `ratio` is the raw changed fraction (every changed pixel);
+/// * `filtered_ratio` counts only pixels in kept regions (after
+///   `min_pixels` grouping and `ignore_rects` exclusion);
+/// * `success_hint` is true when the filtered pixels reach `min_pixels`
+///   (see `DiffOutcome::filtered_success`) or the text changed. It must
+///   never compare the 0..=1 ratio against the 0..=255 per-channel
+///   `threshold`.
+///
+/// `compare_images`/`VisualComparison` in `intelligence::visual` do not
+/// expose the filtered fraction or ignore rects yet, so this goes through
+/// `screenshots::diff_regions_with_ignore` directly; adding
+/// `filtered_ratio` to `VisualComparison` is a follow-up for that module.
+fn vision_comparison_json(
+    before: &VisionCapture,
+    after: &VisionCapture,
+    threshold: u8,
+    min_pixels: u64,
+    ignore_rects: &[Rect],
+) -> ApiResult<Value> {
+    let outcome = screenshots::diff_regions_with_ignore(
+        &before.image(),
+        &after.image(),
+        threshold,
+        min_pixels,
+        ignore_rects,
+    );
+    let (text_added, text_removed) = before.index().text_diff(&after.index());
+    let success_hint =
+        outcome.filtered_success(min_pixels) || !text_added.is_empty() || !text_removed.is_empty();
+    let changed_regions: Vec<Value> = outcome
+        .regions
+        .iter()
+        .map(|region| {
+            json!({
+                "rect": {
+                    "x": region.x as f32,
+                    "y": region.y as f32,
+                    "width": region.width as f32,
+                    "height": region.height as f32,
+                },
+                "pixels": region.pixels,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "ratio": outcome.ratio,
+        "filtered_ratio": outcome.filtered_ratio,
+        "changed_regions": changed_regions,
+        "text_added": text_added,
+        "text_removed": text_removed,
+        "success_hint": success_hint,
+    }))
+}
+
+/// Resolve caller-supplied ignore clips (viewport coordinates) plus,
+/// optionally, the focused element's rectangle from each capture into
+/// image-space rects for [`screenshots::diff_regions_with_ignore`].
+fn vision_ignore_rects(
+    clips: Option<&[ScreenshotClip]>,
+    ignore_focused: bool,
+    captures: &[&VisionCapture],
+) -> Vec<Rect> {
+    let mut rects: Vec<Rect> = clips
+        .unwrap_or_default()
+        .iter()
+        .map(|clip| Rect {
+            x: clip.x,
+            y: clip.y,
+            width: clip.width,
+            height: clip.height,
+        })
+        .collect();
+    if ignore_focused {
+        for capture in captures {
+            if let Some(rect) = vision_focused_rect(capture) {
+                rects.push(rect);
+            }
+        }
+    }
+    rects
+}
+
+/// The focused element's rectangle in viewport coordinates, if the page
+/// records one. Focus lives in the transient `PageSession` (outside the
+/// captures this service keeps), but `PageSession` mirrors script- and
+/// probe-driven focus into the `data-nexium-focus` attribute on `<html>`
+/// (see `sync_focus_from_dom` in the interaction layer), which survives in
+/// the cloned page document. Reading it back here replicates that sync
+/// without needing `PageSession` changes; absent/invalid focus simply
+/// yields no rect. Limitation: pointer-click focus is only kept in the
+/// ephemeral `PageSession` (not mirrored to the DOM), so it is not
+/// recovered here — exposing it needs a `PageSession`/`Browser` accessor
+/// outside this module's ownership.
+fn vision_focused_rect(capture: &VisionCapture) -> Option<Rect> {
+    let document = &capture.page.document;
+    let root = document
+        .descendants(document.document_node())
+        .into_iter()
+        .find(|&node| document.tag_name(node) == Some("html"))?;
+    let index: usize = document
+        .get_attribute(root, "data-nexium-focus")?
+        .trim()
+        .parse()
+        .ok()?;
+    let node = NodeId::from_index(index);
+    if !document
+        .try_node(node)
+        .is_some_and(|candidate| candidate.is_element())
+    {
+        return None;
+    }
+    let rect = capture.rendered.layout.node_rect(node)?;
+    Some(Rect {
+        x: rect.x - capture.scroll.0,
+        y: rect.y - capture.scroll.1,
+        width: rect.width,
+        height: rect.height,
+    })
 }
 
 /// Vision regions are viewport-relative; `VisualIndex` boxes are document-space.

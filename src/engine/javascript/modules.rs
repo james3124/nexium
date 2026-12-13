@@ -12,7 +12,8 @@
 //! - absolute path: `/assets/foo.js`
 //! - absolute URLs: `http://`, `https://` and `data:` URLs
 //! - bare specifiers mapped by a `<script type="importmap">` entry, including
-//!   trailing-slash prefix mappings
+//!   trailing-slash prefix mappings and `scopes` (longest matching scope
+//!   prefix first, then top-level `imports`)
 //!
 //! Unmapped bare specifiers are rejected. `file:` and other schemes are
 //! rejected.
@@ -31,21 +32,42 @@ use boa_engine::{Context, JsError, JsNativeError, JsObject, JsResult, JsString, 
 use url::Url;
 
 use crate::engine::dom::Document;
-use crate::networking::HttpClient;
+use crate::networking::{HttpClient, Request};
 
-use super::{fetch, js_string_value, value_to_display};
+use super::{document_rc, fetch, js_string_value, value_to_display, with_state};
 
 /// Bare specifier entries from the document's `<script type="importmap">`.
 #[derive(Default)]
 pub(crate) struct ImportMap {
     imports: HashMap<String, Url>,
     prefixes: Vec<(String, Url)>,
+    /// Scoped mappings sorted by descending scope-prefix length, so the
+    /// longest scope matching a referrer is tried first.
+    scopes: Vec<ScopedMapping>,
+}
+
+struct ScopedMapping {
+    /// Scope prefix URL: the scope key resolved against the import-map
+    /// base URL. A referrer is in scope when its serialized URL starts
+    /// with this string.
+    prefix: Url,
+    map: ImportMap,
 }
 
 impl ImportMap {
-    /// Read the first import map in the document. Invalid JSON or a missing
-    /// `imports` object yields an empty map instead of an error.
+    /// Read the first import map in the document. Invalid JSON or a
+    /// missing `imports`/`scopes` object yields an (empty) map instead of
+    /// an error.
     pub(crate) fn from_document(document: &Document, base_url: &Url) -> Self {
+        Self::from_document_if_present(document, base_url).unwrap_or_default()
+    }
+
+    /// Like [`ImportMap::from_document`], but returns `None` when the
+    /// document contains no import-map script at all. Resolution uses
+    /// this to re-read the *current* map (so a script-added import map
+    /// takes effect for later imports) while falling back to the map
+    /// captured at startup when none is present any more.
+    fn from_document_if_present(document: &Document, base_url: &Url) -> Option<Self> {
         for id in document.descendants(document.document_node()) {
             if document.tag_name(id) != Some("script") {
                 continue;
@@ -54,21 +76,63 @@ impl ImportMap {
                 .get_attribute(id, "type")
                 .is_some_and(|value| value.trim().eq_ignore_ascii_case("importmap"));
             if is_import_map {
-                return Self::parse(&document.text_content(id), base_url);
+                return Some(Self::parse(&document.text_content(id), base_url));
             }
         }
-        Self::default()
+        None
     }
 
     fn parse(json: &str, base_url: &Url) -> Self {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
             return Self::default();
         };
-        let Some(imports) = value.get("imports").and_then(|imports| imports.as_object()) else {
-            return Self::default();
-        };
         let mut map = Self::default();
-        for (specifier, target) in imports {
+        if let Some(imports) = value.get("imports").and_then(|imports| imports.as_object()) {
+            Self::parse_mappings(imports, base_url, &mut map);
+        }
+        if let Some(scopes) = value.get("scopes").and_then(|scopes| scopes.as_object()) {
+            for (scope_prefix, scope_value) in scopes {
+                let Some(scope_object) = scope_value.as_object() else {
+                    continue;
+                };
+                // Scope keys and mapping targets alike are resolved
+                // against the import-map base URL, mirroring how
+                // top-level targets are resolved.
+                let prefix = Url::parse(scope_prefix)
+                    .or_else(|_| base_url.join(scope_prefix))
+                    .ok();
+                let Some(prefix) = prefix else {
+                    continue;
+                };
+                let mut scoped = Self::default();
+                // Canonical shape: the scope value is itself the
+                // specifier mapping object.
+                Self::parse_mappings(scope_object, base_url, &mut scoped);
+                // Tolerated shape: the scope value wraps its mappings
+                // in an `imports` object.
+                if let Some(imports) = scope_object
+                    .get("imports")
+                    .and_then(|imports| imports.as_object())
+                {
+                    Self::parse_mappings(imports, base_url, &mut scoped);
+                }
+                map.scopes.push(ScopedMapping {
+                    prefix,
+                    map: scoped,
+                });
+            }
+            map.scopes
+                .sort_by_key(|scope| std::cmp::Reverse(scope.prefix.as_str().len()));
+        }
+        map
+    }
+
+    fn parse_mappings(
+        mappings: &serde_json::Map<String, serde_json::Value>,
+        base_url: &Url,
+        map: &mut ImportMap,
+    ) {
+        for (specifier, target) in mappings {
             let Some(target) = target.as_str() else {
                 continue;
             };
@@ -84,10 +148,26 @@ impl ImportMap {
         }
         map.prefixes
             .sort_by_key(|entry| std::cmp::Reverse(entry.0.len()));
-        map
     }
 
-    fn resolve(&self, specifier: &str) -> Option<Url> {
+    /// Resolve `specifier` for a module at `referrer_url`. Matching
+    /// scopes (referrer URL starts with the scope prefix) are tried
+    /// longest-prefix first, then shorter matching scopes, and finally
+    /// the top-level `imports` mappings.
+    fn resolve(&self, specifier: &str, referrer_url: Option<&str>) -> Option<Url> {
+        if let Some(referrer_url) = referrer_url {
+            for scope in &self.scopes {
+                if referrer_url.starts_with(scope.prefix.as_str())
+                    && let Some(target) = scope.map.resolve_mapping(specifier)
+                {
+                    return Some(target);
+                }
+            }
+        }
+        self.resolve_mapping(specifier)
+    }
+
+    fn resolve_mapping(&self, specifier: &str) -> Option<Url> {
         if let Some(target) = self.imports.get(specifier) {
             return Some(target.clone());
         }
@@ -140,11 +220,29 @@ impl ModuleRegistry {
             || specifier == "."
             || specifier == "..";
         if !relative {
-            let mapped = self.import_map.resolve(specifier).ok_or_else(|| {
-                type_error(format!(
-                    "cannot resolve bare module specifier `{specifier}`"
-                ))
-            })?;
+            let referrer_url = referrer
+                .and_then(|path| Url::parse(&path.to_string_lossy()).ok())
+                .unwrap_or_else(|| self.base_url.clone());
+            // Re-read the document's current import map so that an import
+            // map added by a script takes effect for subsequent imports.
+            // The map captured at startup is the fallback when the
+            // document is not reachable from here (e.g. module workers)
+            // or no longer contains an import-map script. Module caching
+            // is unaffected: it is keyed by the resolved URL below, so a
+            // specifier that resolves to the same URL reuses the cached
+            // module instance.
+            let live_map = document_rc().and_then(|document| {
+                let document = document.try_borrow().ok()?;
+                ImportMap::from_document_if_present(&document, &self.base_url)
+            });
+            let import_map = live_map.as_ref().unwrap_or(&self.import_map);
+            let mapped = import_map
+                .resolve(specifier, Some(referrer_url.as_str()))
+                .ok_or_else(|| {
+                    type_error(format!(
+                        "cannot resolve bare module specifier `{specifier}`"
+                    ))
+                })?;
             return supported_module_url(mapped, specifier);
         }
         let base = referrer
@@ -165,9 +263,11 @@ impl ModuleRegistry {
         })
     }
 
-    /// Read the source text for a module URL.
+    /// Read the source text for a module URL. The registry base URL (the
+    /// page URL, or the worker script URL for module workers) is the
+    /// origin that cross-origin module fetches are checked against.
     fn fetch_source(&self, url: &Url) -> JsResult<String> {
-        fetch_module_source(url, self.client.clone())
+        fetch_module_source_with_base(url, self.client.clone(), Some(&self.base_url))
     }
 
     /// Load a module (or return the cached instance for its resolved URL).
@@ -314,8 +414,25 @@ fn supported_module_url(url: Url, specifier: &str) -> JsResult<Url> {
     }
 }
 
-/// Fetch module source for a supported URL scheme.
+/// Fetch module source for a supported URL scheme. The page origin is
+/// taken from the current JS state when available (kept for existing
+/// `data:` callers such as workers); the registry fetch path passes its
+/// base URL explicitly via [`fetch_module_source_with_base`].
 pub(crate) fn fetch_module_source(url: &Url, client: Option<Arc<HttpClient>>) -> JsResult<String> {
+    let base_url = with_state(|state| state.base_url.clone());
+    fetch_module_source_with_base(url, client, base_url.as_ref())
+}
+
+/// Fetch module source for a supported URL scheme, enforcing for
+/// http(s) URLs both the CORS check (cross-origin to `base_url` requires a
+/// matching `Access-Control-Allow-Origin`; same-origin is exempt) and the
+/// JavaScript MIME-type requirement. `data:` URLs are exempt from both
+/// (already decoded locally).
+pub(crate) fn fetch_module_source_with_base(
+    url: &Url,
+    client: Option<Arc<HttpClient>>,
+    base_url: Option<&Url>,
+) -> JsResult<String> {
     match url.scheme() {
         "data" => decode_data_url(url),
         "http" | "https" => {
@@ -324,8 +441,33 @@ pub(crate) fn fetch_module_source(url: &Url, client: Option<Arc<HttpClient>>) ->
                     "cannot load module `{url}`: network access is unavailable"
                 )));
             };
-            fetch::fetch_text_sync(url.clone(), Some(client))
-                .map_err(|error| type_error(format!("failed to load module `{url}`: {error}")))
+            let mut request = Request::get(url.clone());
+            if let Some(origin) = base_url.and_then(|base| fetch::origin_header_value(base))
+                && let Ok(value) = hyper::header::HeaderValue::from_str(&origin)
+            {
+                request
+                    .headers
+                    .insert(hyper::header::HeaderName::from_static("origin"), value);
+            }
+            let response = fetch::fetch_response_blocking(Some(client), request)
+                .map_err(|error| type_error(format!("failed to load module `{url}`: {error}")))?;
+            if let Some(base) = base_url {
+                fetch::check_cors_response(base, &response.url, false, &response).map_err(
+                    |error| {
+                        type_error(format!(
+                            "failed to load module `{url}`: blocked by CORS policy: {error}"
+                        ))
+                    },
+                )?;
+            }
+            if !fetch::is_javascript_mime(response.mime_type().as_deref()) {
+                return Err(type_error(format!(
+                    "failed to load module `{url}`: MIME type `{}` is not a \
+                     JavaScript MIME type",
+                    response.mime_type().as_deref().unwrap_or("<missing>")
+                )));
+            }
+            Ok(String::from_utf8_lossy(&response.body).into_owned())
         }
         scheme => Err(type_error(format!(
             "unsupported module scheme `{scheme}` for `{url}`"

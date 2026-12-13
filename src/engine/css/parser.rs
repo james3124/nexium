@@ -27,6 +27,41 @@ pub enum Rule {
     Media(MediaRule),
     Import(ImportRule),
     Supports(SupportsRule),
+    FontFace(FontFaceRule),
+}
+
+/// A parsed `@font-face` rule. `weight` is the first (lowest) value of the
+/// `font-weight` descriptor range (`weight_max` holds the second value, if
+/// any); `style` is the lowercased `font-style` descriptor (`"normal"`,
+/// `"italic"` or `"oblique"`); `stretch` records `font-stretch` verbatim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontFaceRule {
+    pub family: String,
+    pub srcs: Vec<FontFaceSource>,
+    pub weight: u16,
+    pub weight_max: Option<u16>,
+    pub style: String,
+    pub stretch: Option<String>,
+}
+
+impl FontFaceRule {
+    /// True when the `font-style` descriptor asks for an italic/oblique face.
+    pub fn is_italic(&self) -> bool {
+        self.style.starts_with("italic") || self.style.starts_with("oblique")
+    }
+}
+
+/// One entry of an `@font-face` `src` descriptor, in source order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FontFaceSource {
+    Url {
+        url: String,
+        /// The `format(...)` hint that followed the `url(...)`, if any.
+        format: Option<String>,
+    },
+    /// A `local(...)` source: a font installed on the user's system. The
+    /// renderer has no local-font store, so these are recorded but not used.
+    Local(String),
 }
 
 #[derive(Clone, Debug)]
@@ -412,6 +447,19 @@ impl Parser {
                 return None;
             }
             return Some(Rule::Media(MediaRule { queries, rules }));
+        }
+
+        if name.eq_ignore_ascii_case("font-face") {
+            if !matches!(self.peek(), Some(Token::LBrace)) {
+                if matches!(self.peek(), Some(Token::Semicolon)) {
+                    self.pos += 1;
+                }
+                return None;
+            }
+            self.pos += 1;
+            let declarations = self.parse_declarations();
+            self.expect_rbrace();
+            return build_font_face_rule(&declarations).map(Rule::FontFace);
         }
 
         // Unsupported at-rules: skip a declaration or a whole block.
@@ -1103,6 +1151,147 @@ fn namespace_selector_for_url(url: &str) -> NamespaceSelector {
         }
         _ => NamespaceSelector::Never,
     }
+}
+
+/// Build a [`FontFaceRule`] from `@font-face` declarations. Returns `None`
+/// for a malformed block (missing/empty `font-family`); such blocks are
+/// skipped without disturbing the rules that follow.
+fn build_font_face_rule(declarations: &[Declaration]) -> Option<FontFaceRule> {
+    let mut family = String::new();
+    let mut srcs: Vec<FontFaceSource> = Vec::new();
+    let mut weight = 400u16;
+    let mut weight_max = None;
+    let mut style = "normal".to_owned();
+    let mut stretch = None;
+
+    for declaration in declarations {
+        match declaration.name.as_str() {
+            "font-family" => {
+                family = descriptor_text(&declaration.value);
+            }
+            "src" => {
+                srcs = parse_font_face_srcs(&declaration.value);
+            }
+            "font-weight" => {
+                let numbers: Vec<u16> = significant(&declaration.value)
+                    .iter()
+                    .filter_map(|value| number(value))
+                    .map(|n| n.clamp(1.0, 1000.0) as u16)
+                    .collect();
+                if !numbers.is_empty() {
+                    weight = numbers[0];
+                    weight_max = numbers.get(1).copied();
+                } else if let Some(keyword) = significant(&declaration.value)
+                    .iter()
+                    .find_map(|value| ident(value))
+                {
+                    weight = match keyword.to_ascii_lowercase().as_str() {
+                        "bold" | "bolder" => 700,
+                        "lighter" => 300,
+                        _ => 400,
+                    };
+                }
+            }
+            "font-style" => {
+                if let Some(keyword) = significant(&declaration.value)
+                    .iter()
+                    .find_map(|value| ident(value))
+                {
+                    style = keyword.to_ascii_lowercase();
+                }
+            }
+            "font-stretch" => {
+                let text = descriptor_text(&declaration.value);
+                if !text.is_empty() {
+                    stretch = Some(text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let family = family
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+        .to_owned();
+    if family.is_empty() {
+        return None;
+    }
+    Some(FontFaceRule {
+        family,
+        srcs,
+        weight,
+        weight_max,
+        style,
+        stretch,
+    })
+}
+
+/// Text of a descriptor value: quoted strings verbatim, other components
+/// joined with single spaces (unquoted multi-word family names).
+fn descriptor_text(values: &[ComponentValue]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for value in significant(values) {
+        match value {
+            ComponentValue::StringLiteral(text) => parts.push(text.clone()),
+            ComponentValue::Ident(text) => parts.push(text.clone()),
+            ComponentValue::Number(n) => parts.push(format_number(*n)),
+            ComponentValue::Percentage(n) => parts.push(format!("{}%", format_number(*n))),
+            ComponentValue::Dimension { value, unit } => {
+                parts.push(format!("{}{}", format_number(*value), unit))
+            }
+            ComponentValue::Function { args, .. } => {
+                let inner = descriptor_text(args);
+                if !inner.is_empty() {
+                    parts.push(inner);
+                }
+            }
+            _ => {}
+        }
+    }
+    parts.join(" ")
+}
+
+/// Parse a `src` descriptor value into ordered sources. `url(...)` (quoted
+/// and unquoted) and `local(...)` are recognised; a following `format(...)`
+/// is attached to the preceding URL source.
+fn parse_font_face_srcs(values: &[ComponentValue]) -> Vec<FontFaceSource> {
+    let mut srcs: Vec<FontFaceSource> = Vec::new();
+    for value in values {
+        match value {
+            ComponentValue::Url(url) => {
+                srcs.push(FontFaceSource::Url {
+                    url: url.trim().to_owned(),
+                    format: None,
+                });
+            }
+            ComponentValue::Function { name, args } if name.eq_ignore_ascii_case("url") => {
+                let url = descriptor_text(args);
+                if !url.is_empty() {
+                    srcs.push(FontFaceSource::Url { url, format: None });
+                }
+            }
+            ComponentValue::Function { name, args } if name.eq_ignore_ascii_case("local") => {
+                let local = descriptor_text(args);
+                if !local.is_empty() {
+                    srcs.push(FontFaceSource::Local(local));
+                }
+            }
+            ComponentValue::Function { name, args } if name.eq_ignore_ascii_case("format") => {
+                let hint = descriptor_text(args);
+                if let Some(FontFaceSource::Url { format, .. }) = srcs.last_mut()
+                    && format.is_none()
+                    && !hint.is_empty()
+                {
+                    *format = Some(hint);
+                }
+            }
+            _ => {}
+        }
+    }
+    srcs
 }
 
 fn parse_supports_prelude(tokens: &[Token]) -> SupportsCondition {

@@ -237,12 +237,100 @@ pub enum GridTrack {
     },
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// A parsed track template: the tracks plus, for every grid line
+/// (`tracks.len() + 1` entries), the custom names written in `[...]`
+/// brackets before that line. Line 0 is before the first track,
+/// line `n` sits between tracks `n - 1` and `n`, and the final line
+/// is after the last track. Names are stored lowercased (custom
+/// idents are matched case-insensitively in this engine).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridTrackList {
+    pub tracks: Vec<GridTrack>,
+    pub line_names: Vec<Vec<String>>,
+}
+
+impl GridTrackList {
+    pub fn new(tracks: Vec<GridTrack>, mut line_names: Vec<Vec<String>>) -> Self {
+        line_names.resize(tracks.len() + 1, Vec::new());
+        line_names.truncate(tracks.len() + 1);
+        Self { tracks, line_names }
+    }
+
+    pub fn empty() -> Self {
+        Self {
+            tracks: Vec::new(),
+            line_names: vec![Vec::new()],
+        }
+    }
+}
+
+/// One validated named area from `grid-template-areas`, expressed in
+/// 0-based grid *line* indices (so a one-cell area at track row 0,
+/// column 0 has `row_start == col_start == 0` and
+/// `row_end == col_end == 1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GridAreaRect {
+    pub name: String,
+    pub row_start: usize,
+    pub col_start: usize,
+    pub row_end: usize,
+    pub col_end: usize,
+}
+
+/// Derive the rectangle of every named (non-empty) cell in validated
+/// `grid-template-areas` rows, in first-appearance order. Empty
+/// strings mark null cells. Assumes rectangular shapes (validation
+/// happens in the `grid-template-areas` parser); for unvalidated
+/// input the bounding box of each name is used.
+pub fn grid_area_rects(rows: &[Vec<String>]) -> Vec<GridAreaRect> {
+    let mut rects: Vec<GridAreaRect> = Vec::new();
+    for (row, cells) in rows.iter().enumerate() {
+        for (col, name) in cells.iter().enumerate() {
+            if name.is_empty() {
+                continue;
+            }
+            match rects.iter_mut().find(|rect| &rect.name == name) {
+                Some(rect) => {
+                    rect.row_start = rect.row_start.min(row);
+                    rect.col_start = rect.col_start.min(col);
+                    rect.row_end = rect.row_end.max(row + 1);
+                    rect.col_end = rect.col_end.max(col + 1);
+                }
+                None => rects.push(GridAreaRect {
+                    name: name.clone(),
+                    row_start: row,
+                    col_start: col,
+                    row_end: row + 1,
+                    col_end: col + 1,
+                }),
+            }
+        }
+    }
+    rects
+}
+
+/// One side of a grid item's placement.
+///
+/// `Named` carries the (lowercased) line name and an occurrence
+/// index: `1` is the first line with that name, `2` the second,
+/// `-1` the last line with that name (from `-name` or `-1 name`),
+/// and so on. `SpanNamed` is `span <n>? <name>`: the `n`th line with
+/// that name counted from the opposite definite line, falling back
+/// to a plain span of `n` tracks when the opposite side is auto.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum GridPlacement {
     #[default]
     Auto,
     Line(i32),
     Span(u32),
+    Named {
+        name: String,
+        index: i32,
+    },
+    SpanNamed {
+        name: String,
+        index: i32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -349,6 +437,103 @@ impl PaintColor {
             PaintColor::Rgba(color) => color,
         }
     }
+}
+
+/// One layer of a `box-shadow` list:
+/// `<offset-x> <offset-y> [<blur-radius> [<spread-radius>]] [<color>] [<inset>]`.
+/// Lengths are unresolved (they may use `em`, `calc()`, ...) and are resolved
+/// against the element's font size at paint time, like other lengths.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoxShadow {
+    pub offset_x: Length,
+    pub offset_y: Length,
+    pub blur_radius: Length,
+    pub spread_radius: Length,
+    pub color: PaintColor,
+    pub inset: bool,
+}
+
+impl Default for BoxShadow {
+    fn default() -> Self {
+        Self {
+            offset_x: Length::Px(0.0),
+            offset_y: Length::Px(0.0),
+            blur_radius: Length::Px(0.0),
+            spread_radius: Length::Px(0.0),
+            color: PaintColor::CurrentColor,
+            inset: false,
+        }
+    }
+}
+
+/// Parse a `box-shadow` declaration value. Returns `Some(vec![])` for
+/// `none`, `Some(layers)` for a valid comma-separated list, and `None` when
+/// the value is malformed (the declaration is then dropped, as in CSS).
+pub fn parse_box_shadow_list(values: &[ComponentValue]) -> Option<Vec<BoxShadow>> {
+    let sig = significant(values);
+    if sig.is_empty() {
+        return None;
+    }
+    if sig.len() == 1 && ident(sig[0]).as_deref() == Some("none") {
+        return Some(Vec::new());
+    }
+    // Split on top-level commas (commas inside rgb()/calc() are nested in a
+    // single Function component, so they never reach this loop).
+    let mut groups: Vec<Vec<&ComponentValue>> = vec![Vec::new()];
+    for value in &sig {
+        if matches!(value, ComponentValue::Comma) {
+            groups.push(Vec::new());
+        } else {
+            groups.last_mut()?.push(*value);
+        }
+    }
+    let mut shadows = Vec::new();
+    for group in groups {
+        if group.is_empty() {
+            return None;
+        }
+        let mut lengths: Vec<Length> = Vec::new();
+        let mut color: Option<PaintColor> = None;
+        let mut inset = false;
+        for token in group {
+            if let Some(Length::Auto) = parse_length(token) {
+                return None;
+            }
+            if ident(token).as_deref() == Some("inset") {
+                if inset {
+                    return None;
+                }
+                inset = true;
+                continue;
+            }
+            if ident(token).as_deref() == Some("none") {
+                return None;
+            }
+            if let Some(parsed) = parse_color(token) {
+                if color.is_some() {
+                    return None;
+                }
+                color = Some(parsed);
+                continue;
+            }
+            match parse_length(token) {
+                Some(length) if !length.is_auto() => lengths.push(length),
+                _ => return None,
+            }
+        }
+        if !(2..=4).contains(&lengths.len()) {
+            return None;
+        }
+        shadows.push(BoxShadow {
+            offset_x: lengths[0],
+            offset_y: lengths[1],
+            blur_radius: lengths.get(2).copied().unwrap_or(Length::Px(0.0)),
+            spread_radius: lengths.get(3).copied().unwrap_or(Length::Px(0.0)),
+            color: color.unwrap_or(PaintColor::CurrentColor),
+            inset,
+        });
+    }
+    Some(shadows)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

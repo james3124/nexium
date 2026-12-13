@@ -1657,15 +1657,18 @@ fn js_matches(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
     let Some(selector) = string_arg(args, 0, context) else {
         return Ok(JsValue::from(false));
     };
+    // Membership in the document-wide `select_all` result evaluates
+    // combinators (descendant/child/sibling) in document context, exactly
+    // as `querySelectorAll` does, and surfaces invalid selectors through
+    // the same host-error path. A node that is not a document element
+    // (text node, detached element, ...) is never in that set, so such
+    // receivers safely yield `false`.
     let document = document()?;
-    let document_ref = document.borrow();
-    if !document_ref.is_element(node) {
-        return Ok(JsValue::from(false));
-    }
-    let matched = document_ref
-        .matches(node, &selector)
+    let matched = document
+        .borrow()
+        .select_all(&selector)
         .map_err(|error| host_error(error.to_string()))?;
-    Ok(JsValue::from(matched))
+    Ok(JsValue::from(matched.contains(&node)))
 }
 
 fn js_closest(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -1673,17 +1676,22 @@ fn js_closest(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
     let Some(selector) = string_arg(args, 0, context) else {
         return Ok(JsValue::null());
     };
+    // Resolve the selector once against the whole document (invalid
+    // selectors throw here, like `querySelectorAll`), then walk from the
+    // receiver itself up through its ancestors and return the first
+    // element in that set, or null when neither the receiver nor any
+    // ancestor matches (including detached and non-element receivers
+    // whose ancestors are not in the document-wide result).
     let found = {
         let document = document()?;
         let document_ref = document.borrow();
+        let matched = document_ref
+            .select_all(&selector)
+            .map_err(|error| host_error(error.to_string()))?;
         let mut current = Some(node);
         let mut found = None;
         while let Some(id) = current {
-            if document_ref.is_element(id)
-                && document_ref
-                    .matches(id, &selector)
-                    .map_err(|error| host_error(error.to_string()))?
-            {
+            if matched.contains(&id) {
                 found = Some(id);
                 break;
             }
@@ -1999,9 +2007,49 @@ fn inline_style_map(node: NodeId) -> HashMap<String, String> {
 }
 
 fn layout_rect_for(node: NodeId) -> [f32; 4] {
-    with_state(|state| state.layout_rects.get(&node.index()).copied())
-        .flatten()
-        .unwrap_or([0.0, 0.0, 0.0, 0.0])
+    // Published rects are document-space; client rects are
+    // viewport-relative, so subtract the host scroll offset. At scroll 0
+    // this is identical to the published rect.
+    //
+    // Fixed-anchored boxes are the exception: the host lays out at
+    // scroll 0, where a fixed containing block is the viewport rect at
+    // the scroll origin, so such a published rect is already
+    // viewport-relative and must not be shifted. This engine positions
+    // fixed boxes against the viewport regardless of transformed
+    // ancestors, so normal-flow descendants of a fixed element inherit
+    // the anchoring; the published computed styles (published atomically
+    // with the rects) identify them. Sticky boxes get no exemption:
+    // their snapshot is clamped at scroll 0 and the correct stuck
+    // position at another scroll needs containing-block clamping data
+    // the snapshot does not carry, so subtraction is correct only while
+    // unstuck. (Observer entries in `observers.rs` still subtract scroll
+    // uniformly, including for fixed boxes.)
+    with_state(|state| -> Option<[f32; 4]> {
+        let rect = state.layout_rects.get(&node.index()).copied()?;
+        let document = state.document.borrow();
+        let fixed_anchored =
+            std::iter::once(node)
+                .chain(document.ancestors(node))
+                .any(|ancestor| {
+                    state
+                        .computed_styles
+                        .get(&ancestor.index())
+                        .and_then(|styles| styles.get("position"))
+                        .is_some_and(|position| position.eq_ignore_ascii_case("fixed"))
+                });
+        if fixed_anchored {
+            Some(rect)
+        } else {
+            Some([
+                rect[0] - (state.scroll_x as f32),
+                rect[1] - (state.scroll_y as f32),
+                rect[2],
+                rect[3],
+            ])
+        }
+    })
+    .flatten()
+    .unwrap_or([0.0, 0.0, 0.0, 0.0])
 }
 
 fn rect_object(rect: [f32; 4], context: &mut Context) -> JsResult<JsValue> {
@@ -2389,7 +2437,14 @@ fn get_ready_state(
     _args: &[JsValue],
     _context: &mut Context,
 ) -> JsResult<JsValue> {
-    Ok(js_string_value("complete"))
+    let stored = with_state(|state| state.ready_state.clone());
+    let value = match stored.as_deref() {
+        Some("loading") => "loading",
+        Some("interactive") => "interactive",
+        Some("complete") => "complete",
+        _ => "complete",
+    };
+    Ok(js_string_value(value))
 }
 
 fn get_url(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {

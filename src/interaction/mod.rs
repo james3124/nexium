@@ -106,6 +106,17 @@ pub struct Navigation {
     pub body: Option<String>,
 }
 
+/// A pending download produced by activating an `<a download>` link.
+/// `filename` is the anchor's `download` attribute value when non-empty;
+/// an empty/absent value means "let the response/URL decide".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingDownload {
+    /// Absolute target URL.
+    pub url: String,
+    /// Suggested filename from the `download` attribute, if any.
+    pub filename: Option<String>,
+}
+
 /// A text selection over the focused text input, textarea or contenteditable
 /// element. Offsets are character (not byte) indices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -113,6 +124,21 @@ pub struct SelectionRange {
     pub node: usize,
     pub start: usize,
     pub end: usize,
+}
+
+/// Interaction state that survives [`PageSession`] recreation for the same
+/// page: hover target, focus (including `:focus-visible` behaviour),
+/// text selection and any pending navigation. [`Browser`](crate::Browser)
+/// stores this on its tab between separate API calls; in-memory only (the
+/// on-disk `SessionTab` format does not carry it yet).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageSessionState {
+    pub hovered: Option<NodeId>,
+    pub focus: Option<NodeId>,
+    pub focus_visible: bool,
+    pub selection: Option<SelectionRange>,
+    pub pending_navigation: Option<Navigation>,
+    pub pending_download: Option<PendingDownload>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -196,6 +222,7 @@ pub struct PageSession {
     focus_visible: bool,
     selection: Option<SelectionRange>,
     pending_navigation: Option<Navigation>,
+    pending_download: Option<PendingDownload>,
 }
 
 impl PageSession {
@@ -218,6 +245,7 @@ impl PageSession {
             focus_visible: false,
             selection: None,
             pending_navigation: None,
+            pending_download: None,
         };
         if let Some(snapshot) = session
             .page
@@ -275,12 +303,16 @@ impl PageSession {
         self.viewport = normalized_viewport(viewport);
         self.relayout();
         self.clamp_scroll();
+        // `relayout` published the pre-clamp scroll; sync the clamped
+        // value if clamping changed it.
+        self.publish_scroll();
     }
 
     pub fn scroll_to(&mut self, x: f32, y: f32) {
         self.scroll_x = x.max(0.0);
         self.scroll_y = y.max(0.0);
         self.clamp_scroll();
+        self.publish_scroll();
     }
 
     pub fn scroll_by(&mut self, dx: f32, dy: f32) {
@@ -433,6 +465,23 @@ impl PageSession {
             if self.is_link(node)
                 && let Some(href) = result.href.clone()
             {
+                // `<a download>`: remember the download intent (with the
+                // attribute's suggested filename) alongside the usual
+                // pending navigation. [`crate::Browser`] intercepts the
+                // navigation and downloads instead of following it; direct
+                // `PageSession` users can read it via
+                // [`Self::pending_download`]/[`Self::take_pending_download`].
+                if let Some(value) = self.page.document.get_attribute(node, "download") {
+                    let value = value.trim();
+                    self.pending_download = Some(PendingDownload {
+                        url: href.clone(),
+                        filename: (!value.is_empty()).then(|| value.to_owned()),
+                    });
+                } else {
+                    // A plain link activation supersedes any download
+                    // intent restored from an earlier session state.
+                    self.pending_download = None;
+                }
                 self.pending_navigation = Some(Navigation {
                     url: href,
                     method: "GET".to_owned(),
@@ -633,6 +682,12 @@ impl PageSession {
         self.focus
     }
 
+    /// Whether the current focus should match `:focus-visible` (keyboard /
+    /// programmatic focus) rather than plain pointer focus.
+    pub fn focus_visible(&self) -> bool {
+        self.focus_visible
+    }
+
     /// Programmatically focus an element, dispatching `blur`/`focusout` for the
     /// previous element and `focus`/`focusin` for the new one.
     pub fn focus_node(&mut self, node: NodeId) -> bool {
@@ -716,6 +771,78 @@ impl PageSession {
         self.pending_navigation.take()
     }
 
+    /// Pending `<a download>` activation recorded for this session, if any.
+    pub fn pending_download(&self) -> Option<&PendingDownload> {
+        self.pending_download.as_ref()
+    }
+
+    /// Take the pending download (if any) out of the session.
+    pub fn take_pending_download(&mut self) -> Option<PendingDownload> {
+        self.pending_download.take()
+    }
+
+    /// Snapshot the interaction state so it can be restored into a later
+    /// [`PageSession`] recreated for the same page (hover, focus including
+    /// `focus_visible`, selection and pending navigation).
+    ///
+    /// The focus probe is synced first so script-driven focus recorded on
+    /// the document (`data-nexium-focus`) is captured. The sync only
+    /// mutates focus when the probe actually changed, which preserves
+    /// pointer focus (`focus_visible == false`) where the probe already
+    /// names the focused node.
+    pub fn capture_state(&mut self) -> PageSessionState {
+        self.sync_focus_from_dom();
+        PageSessionState {
+            hovered: self.hovered,
+            focus: self.focus,
+            focus_visible: self.focus_visible,
+            selection: self.selection,
+            pending_navigation: self.pending_navigation.clone(),
+            pending_download: self.pending_download.clone(),
+        }
+    }
+
+    /// Restore interaction state previously captured by
+    /// [`Self::capture_state`] (possibly by an earlier session for the
+    /// same page).
+    ///
+    /// Hovered/focused nodes that no longer exist (or are no longer
+    /// elements) are dropped. The selection is dropped when its node is
+    /// gone, is not the focus node, or its offsets exceed the editable
+    /// text. Surviving targets are re-published to the selector engine
+    /// and the page is re-laid out so `:hover`, `:focus` and
+    /// `:focus-visible` match again.
+    pub fn restore_state(&mut self, state: PageSessionState) {
+        let node_exists = |node: NodeId| {
+            self.page
+                .document
+                .try_node(node)
+                .is_some_and(|candidate| candidate.is_element())
+        };
+        let hovered = state.hovered.filter(|node| node_exists(*node));
+        let focus = state.focus.filter(|node| node_exists(*node));
+        // `focus_visible` is meaningless without a focus target; dropping
+        // a stale focus also drops it (mirrors `apply_focus_target`).
+        let focus_visible = focus.is_some() && state.focus_visible;
+        let selection = state.selection.filter(|selection| {
+            let node = NodeId::from_index(selection.node);
+            focus == Some(node)
+                && selection.start <= selection.end
+                && self
+                    .editable_text(node)
+                    .is_some_and(|text| selection.end <= text.chars().count())
+        });
+        self.hovered = hovered;
+        self.focus = focus;
+        self.focus_visible = focus_visible;
+        self.selection = selection;
+        self.pending_navigation = state.pending_navigation;
+        self.pending_download = state.pending_download;
+        self.apply_hover_target();
+        self.apply_focus_target();
+        self.relayout();
+    }
+
     /// The form that owns `node`, if any.
     pub fn enclosing_form(&self, node: NodeId) -> Option<NodeId> {
         self.form_owner(node)
@@ -777,6 +904,7 @@ impl PageSession {
         self.focus_visible = false;
         self.selection = None;
         self.pending_navigation = None;
+        self.pending_download = None;
         self.relayout();
         Ok(self.page.clone())
     }
@@ -1447,7 +1575,17 @@ impl PageSession {
                 (id.index(), computed_style_strings(style, rect))
             })
             .collect();
-        runtime.set_layout(rects, styles);
+        runtime.set_layout(rects, styles, self.scroll_x as f64, self.scroll_y as f64);
+    }
+
+    /// Publish only the scroll offset. The layout rects already stored in
+    /// the runtime are document-space, so they stay valid across scrolls;
+    /// the runtime converts them to viewport coordinates per entry.
+    fn publish_scroll(&self) {
+        let Some(runtime) = self.page.script_session() else {
+            return;
+        };
+        runtime.set_scroll(self.scroll_x as f64, self.scroll_y as f64);
     }
 
     fn clamp_scroll(&mut self) {
@@ -1724,6 +1862,37 @@ fn border_style_name(style: BorderStyle) -> &'static str {
     }
 }
 
+/// Serialize `box-shadow` layers in declaration order as
+/// `[inset] <offset-x> <offset-y> <blur> <spread> <color>`, comma-joined.
+/// The cascade already resolves `currentColor` to a plain color when it
+/// applies the declaration (see `ComputedStyle::apply`); resolving against
+/// the element color here as well keeps manually built styles correct.
+fn css_box_shadow(style: &ComputedStyle) -> String {
+    if style.box_shadows.is_empty() {
+        return "none".to_owned();
+    }
+    style
+        .box_shadows
+        .iter()
+        .map(|shadow| {
+            let color = css_color(shadow.color.resolve(style.color));
+            let lengths = format!(
+                "{} {} {} {}",
+                css_length(shadow.offset_x),
+                css_length(shadow.offset_y),
+                css_length(shadow.blur_radius),
+                css_length(shadow.spread_radius)
+            );
+            if shadow.inset {
+                format!("inset {lengths} {color}")
+            } else {
+                format!("{lengths} {color}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Serialize the computed style subset exposed through `getComputedStyle`.
 fn computed_style_strings(style: &ComputedStyle, rect: Option<Rect>) -> HashMap<String, String> {
     let mut out = HashMap::new();
@@ -1891,6 +2060,12 @@ fn computed_style_strings(style: &ComputedStyle, rect: Option<Rect>) -> HashMap<
     }
     put("flex-grow", css_number(style.flex_grow));
     put("flex-shrink", css_number(style.flex_shrink));
+    put("box-shadow", css_box_shadow(style));
+    // `Transform` is a scalar summary (independent translate/scale/rotate
+    // fields, no transform-origin and no function-order preservation), so
+    // the rotate-aware matrix below follows that existing convention:
+    // a = sx*cos, b = sx*sin, c = -sy*sin, d = sy*cos, e/f = px translate.
+    // Non-px translates contribute 0, as before.
     let transform = style.transform;
     put(
         "transform",
@@ -1905,10 +2080,13 @@ fn computed_style_strings(style: &ComputedStyle, rect: Option<Rect>) -> HashMap<
                 Length::Px(value) => value,
                 _ => 0.0,
             };
+            let (sin, cos) = transform.rotate_deg.to_radians().sin_cos();
             format!(
-                "matrix({}, 0, 0, {}, {}, {})",
-                css_number(transform.scale_x),
-                css_number(transform.scale_y),
+                "matrix({}, {}, {}, {}, {}, {})",
+                css_number(transform.scale_x * cos),
+                css_number(transform.scale_x * sin),
+                css_number(-transform.scale_y * sin),
+                css_number(transform.scale_y * cos),
                 css_number(translate_x),
                 css_number(translate_y)
             )

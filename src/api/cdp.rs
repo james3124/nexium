@@ -3,6 +3,10 @@
 //! Discovery: `/json/version`, `/json/list`, `/json/new`.
 //! Endpoints: `/devtools/page/{id}` and `/devtools/browser`.
 //! Domains: Browser, Target, Page, Runtime (core commands).
+//!
+//! `/json/protocol` and `Schema.getDomains` are generated from
+//! [`super::cdp_registry`], the single registry of dispatched commands;
+//! only genuinely implemented commands are advertised there.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -16,12 +20,32 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
+use super::cdp_registry;
 use super::service::{
     ApiError, ApiService, AuthContext, ClickOptions, CreateOptions, EvaluateOptions, HoverOptions,
     PressOptions, ScreenshotOptions, TypeOptions,
 };
 
 const AGENT: &str = "cdp";
+
+/// CDP protocol version reported by `Browser.getVersion`, `/json/version`
+/// and `/json/protocol`. Honest only while the registry describes the
+/// implemented subset (see `docs/V8_CDP_PLAN.md` decision 5).
+pub(crate) const PROTOCOL_VERSION: &str = "1.3";
+
+/// JavaScript engine reported as `jsVersion` / `V8-Version`.
+// TODO(v8): report the real engine once `crate::engine::javascript`
+// exposes its backend version (e.g. `engine_version()`); today every
+// session runs on Boa, so this stays a single-source constant here.
+pub(crate) const JS_ENGINE_VERSION: &str = "Boa";
+
+pub(crate) fn js_engine_version() -> &'static str {
+    JS_ENGINE_VERSION
+}
+
+fn browser_product() -> String {
+    format!("NexiumX/{}", env!("CARGO_PKG_VERSION"))
+}
 
 static TARGETS: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -86,76 +110,53 @@ pub(crate) async fn version(
 ) -> Json<Value> {
     let host = host_of(&headers);
     Json(json!({
-        "Browser": format!("NexiumX/{}", crate::VERSION),
-        "Protocol-Version": "1.3",
+        "Browser": browser_product(),
+        "Protocol-Version": PROTOCOL_VERSION,
         "User-Agent": service.config().user_agent,
-        "V8-Version": "Boa",
+        "V8-Version": js_engine_version(),
         "WebKit-Version": "",
         "webSocketDebuggerUrl": format!("ws://{host}/devtools/browser"),
     }))
 }
 
-pub(crate) async fn protocol() -> Json<Value> {
-    Json(json!({
+/// `/json/protocol` payload, generated from the single command registry
+/// in [`cdp_registry`]: only implemented commands are advertised, so this
+/// list can never claim a command dispatch does not honour.
+fn protocol_value() -> Value {
+    let domains: Vec<Value> = cdp_registry::advertised_domains()
+        .iter()
+        .map(|domain| {
+            let commands: Vec<Value> = cdp_registry::advertised_command_names(domain)
+                .iter()
+                .map(|name| json!({ "name": name }))
+                .collect();
+            debug_assert!(
+                !commands.is_empty(),
+                "advertised domain {domain} has no commands"
+            );
+            json!({ "domain": domain, "commands": commands })
+        })
+        .collect();
+    debug_assert!(!domains.is_empty(), "registry advertises no domains");
+    json!({
         "version": { "major": "1", "minor": "3" },
-        "domains": [
-            { "domain": "Browser", "commands": [
-                {"name": "getVersion"}, {"name": "getBrowserCommandLine"},
-                {"name": "close"}
-            ]},
-            { "domain": "Target", "commands": [
-                {"name": "getTargets"}, {"name": "getTargetInfo"},
-                {"name": "createTarget"}, {"name": "closeTarget"},
-                {"name": "attachToTarget"}, {"name": "activateTarget"},
-                {"name": "setDiscoverTargets"}, {"name": "setAutoAttach"},
-                {"name": "detachFromTarget"}
-            ]},
-            { "domain": "Page", "commands": [
-                {"name": "enable"}, {"name": "navigate"}, {"name": "reload"},
-                {"name": "captureScreenshot"}, {"name": "getLayoutMetrics"},
-                {"name": "getFrameTree"}, {"name": "getNavigationHistory"},
-                {"name": "getCookies"}, {"name": "setCookie"},
-                {"name": "deleteCookie"}, {"name": "bringToFront"}, {"name": "close"}
-            ]},
-            { "domain": "Runtime", "commands": [
-                {"name": "enable"}, {"name": "evaluate"},
-                {"name": "callFunctionOn"}, {"name": "getProperties"},
-                {"name": "releaseObject"}
-            ]},
-            { "domain": "DOM", "commands": [
-                {"name": "enable"}, {"name": "getDocument"},
-                {"name": "describeNode"}, {"name": "querySelector"},
-                {"name": "querySelectorAll"}, {"name": "getOuterHTML"},
-                {"name": "getAttributes"}, {"name": "getBoxModel"},
-                {"name": "getContentQuads"}, {"name": "getNodeForLocation"},
-                {"name": "resolveNode"}, {"name": "focus"},
-                {"name": "scrollIntoViewIfNeeded"}
-            ]},
-            { "domain": "Input", "commands": [
-                {"name": "dispatchMouseEvent"}, {"name": "dispatchKeyEvent"},
-                {"name": "insertText"}
-            ]},
-            { "domain": "Network", "commands": [
-                {"name": "enable"}, {"name": "setCacheDisabled"},
-                {"name": "clearBrowserCache"}
-            ]},
-            { "domain": "Storage", "commands": [
-                {"name": "getCookies"}, {"name": "setCookies"},
-                {"name": "clearDataForOrigin"}, {"name": "getUsageAndQuota"}
-            ]},
-            { "domain": "Log", "commands": [ {"name": "enable"} ] },
-            { "domain": "Console", "commands": [ {"name": "enable"} ] },
-            { "domain": "Performance", "commands": [
-                {"name": "enable"}, {"name": "disable"}, {"name": "getMetrics"}
-            ]},
-            { "domain": "Security", "commands": [ {"name": "enable"} ] },
-            { "domain": "Emulation", "commands": [
-                {"name": "setDeviceMetricsOverride"},
-                {"name": "clearDeviceMetricsOverride"}
-            ]},
-            { "domain": "Schema", "commands": [ {"name": "getDomains"} ] }
-        ]
-    }))
+        "domains": domains,
+    })
+}
+
+/// `Schema.getDomains` payload: exactly the domains `/json/protocol`
+/// advertises, because both come from [`cdp_registry::advertised_domains`].
+fn schema_domains_value() -> Value {
+    json!({
+        "domains": cdp_registry::advertised_domains()
+            .iter()
+            .map(|domain| json!({ "name": domain }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+pub(crate) async fn protocol() -> Json<Value> {
+    Json(protocol_value())
 }
 
 pub(crate) async fn close_target(
@@ -533,11 +534,11 @@ async fn dispatch(
 ) -> Result<Value, (i64, String)> {
     match method {
         "Browser.getVersion" => Ok(json!({
-            "protocolVersion": "1.3",
-            "product": format!("NexiumX/{}", crate::VERSION),
+            "protocolVersion": PROTOCOL_VERSION,
+            "product": browser_product(),
             "revision": "",
             "userAgent": service.config().user_agent,
-            "jsVersion": "Boa",
+            "jsVersion": js_engine_version(),
         })),
         "Browser.close" => Ok(json!({})),
         "Target.getTargets" => {
@@ -737,17 +738,7 @@ async fn dispatch(
                 .map_err(cdp_error)?;
             Ok(json!({}))
         }
-        "Schema.getDomains" => Ok(json!({
-            "domains": [
-                { "name": "Browser" },
-                { "name": "Target" },
-                { "name": "Page" },
-                { "name": "Runtime" },
-                { "name": "DOM" },
-                { "name": "Input" },
-                { "name": "Emulation" }
-            ]
-        })),
+        "Schema.getDomains" => Ok(schema_domains_value()),
         "DOM.getDocument" => {
             let tree = service
                 .dom_tree(auth, Some(target))

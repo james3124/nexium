@@ -639,6 +639,13 @@ async fn mcp_lists_tools_and_executes_browser_calls() {
         "browser_wait",
         "browser_tabs",
         "browser_switch_tab",
+        "browser_bookmarks_add",
+        "browser_bookmarks_list",
+        "browser_bookmarks_remove",
+        "browser_downloads_add",
+        "browser_downloads_list",
+        "browser_downloads_remove",
+        "browser_downloads_clear",
         "browser_session_save",
         "browser_session_restore",
         "browser_evaluate",
@@ -657,6 +664,7 @@ async fn mcp_lists_tools_and_executes_browser_calls() {
         "repo_read",
         "repo_search",
         "repo_navigate",
+        "repo_history",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
     }

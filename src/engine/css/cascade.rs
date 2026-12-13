@@ -380,7 +380,7 @@ fn flatten_sheet<'a>(
                     flatten_sheet(&supports.rules, origin, viewport, out, order);
                 }
             }
-            Rule::Import(_) => {}
+            Rule::Import(_) | Rule::FontFace(_) => {}
         }
     }
 }

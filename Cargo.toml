@@ -31,6 +31,15 @@ hyper-rustls = { version = "0.27.10", default-features = false, features = ["rin
 hyper-util = { version = "0.1.21", features = ["client", "client-legacy", "http1", "http2", "tokio", "server", "service"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+# Optional V8 backend (feature `v8`; Phase 0/1, docs/V8_CDP_PLAN.md). The
+# live crates.io package for denoland/rusty_v8 is named `v8`: the old
+# `rusty_v8` crate stopped at 0.32.1 (2021) and there is no 0.131 release
+# (verified on crates.io/docs.rs, Dec 2026; latest `v8` is 158.1.0, but
+# 130.0.7 is the conservative pin whose classic HandleScope API this spike
+# targets). Enabling `v8` downloads a prebuilt static V8 archive at build
+# time (`V8_FROM_SOURCE=1` builds from source instead); a target without a
+# prebuilt must stay on Boa.
+rusty_v8 = { package = "v8", version = "130.0.7", optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
@@ -45,6 +54,10 @@ url = "2.5.8"
 
 [target.'cfg(target_env = "gnu")'.dependencies]
 libc = "0.2"
+
+[features]
+# V8 JavaScript backend (opt-in only; Boa remains the default engine).
+v8 = ["dep:rusty_v8"]
 
 [profile.dev]
 debug = 0

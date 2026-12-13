@@ -19,12 +19,14 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::service::{
-    ApiError, ApiResult, ApiService, AuthContext, ClickOptions, CreateOptions, EvaluateOptions,
-    HoverOptions, PressOptions, RepoNavigateOptions, RepoOpenOptions, RepoPathOptions,
-    RepoReadOptions, RepoSearchOptions, RepoTreeOptions, ScreenshotOptions, ScrollOptions,
-    SessionOptions, SnapshotOptions, TabsCreateOptions, TabsTargetOptions, TypeOptions,
-    VisionActOptions, VisionAnalyzeOptions, VisionClickOptions, VisionCompareOptions,
-    VisionFindOptions, VisionOptions, VisionTextOptions,
+    ApiError, ApiResult, ApiService, AuthContext, BookmarkAddOptions, BookmarkListOptions,
+    BookmarkRemoveOptions, ClickOptions, CreateOptions, DownloadAddOptions, DownloadClearOptions,
+    DownloadListOptions, DownloadRemoveOptions, EvaluateOptions, HoverOptions, PressOptions,
+    RepoHistoryOptions, RepoNavigateOptions, RepoOpenOptions, RepoPathOptions, RepoReadOptions,
+    RepoSearchOptions, RepoTreeOptions, ScreenshotOptions, ScrollOptions, SessionOptions,
+    SnapshotOptions, TabsCreateOptions, TabsTargetOptions, TypeOptions, VisionActOptions,
+    VisionAnalyzeOptions, VisionClickOptions, VisionCompareOptions, VisionFindOptions,
+    VisionOptions, VisionTextOptions,
 };
 use super::websocket;
 use super::{bidi, cdp, webdriver};
@@ -118,6 +120,7 @@ pub fn router(service: Arc<ApiService>) -> Router {
         .route("/browser/repo/list", post(repo_list))
         .route("/browser/repo/read", post(repo_read))
         .route("/browser/repo/search", post(repo_search))
+        .route("/browser/repo/history", post(repo_history))
         .route("/browser/repo/navigate", post(repo_navigate))
         .route("/browser/snapshot", post(snapshot))
         .route("/browser/extract", post(extract))
@@ -126,6 +129,13 @@ pub fn router(service: Arc<ApiService>) -> Router {
         .route("/browser/tabs/create", post(tabs_create))
         .route("/browser/tabs/close", post(tabs_close))
         .route("/browser/tabs/switch", post(tabs_switch))
+        .route("/browser/bookmarks/add", post(bookmarks_add))
+        .route("/browser/bookmarks/list", post(bookmarks_list))
+        .route("/browser/bookmarks/remove", post(bookmarks_remove))
+        .route("/browser/downloads/add", post(downloads_add))
+        .route("/browser/downloads/list", post(downloads_list))
+        .route("/browser/downloads/remove", post(downloads_remove))
+        .route("/browser/downloads/clear", post(downloads_clear))
         .route("/browser/session/save", post(session_save))
         .route("/browser/session/restore", post(session_restore))
         .route("/browser/session/persisted", get(session_persisted_list))
@@ -813,6 +823,23 @@ async fn repo_search(
     )
 }
 
+async fn repo_history(
+    State(service): State<Arc<ApiService>>,
+    headers: HeaderMap,
+    ApiJson(options): ApiJson<RepoHistoryOptions>,
+) -> Response {
+    let (auth, header_session) = match auth_context(&service, &headers) {
+        Ok(value) => value,
+        Err(error) => return respond(Err(error)),
+    };
+    let session = pick_session(header_session, options.session_id.as_deref());
+    respond(
+        service
+            .repo_history(&auth, session.as_deref(), options)
+            .await,
+    )
+}
+
 async fn repo_navigate(
     State(service): State<Arc<ApiService>>,
     headers: HeaderMap,
@@ -931,6 +958,125 @@ async fn tabs_switch(
     respond(
         service
             .tabs_switch(&auth, session.as_deref(), options)
+            .await,
+    )
+}
+
+async fn bookmarks_add(
+    State(service): State<Arc<ApiService>>,
+    headers: HeaderMap,
+    ApiJson(options): ApiJson<BookmarkAddOptions>,
+) -> Response {
+    let (auth, header_session) = match auth_context(&service, &headers) {
+        Ok(value) => value,
+        Err(error) => return respond(Err(error)),
+    };
+    let session = pick_session(header_session, options.session_id.as_deref());
+    respond(
+        service
+            .bookmarks_add(&auth, session.as_deref(), options)
+            .await,
+    )
+}
+
+async fn bookmarks_list(
+    State(service): State<Arc<ApiService>>,
+    headers: HeaderMap,
+    ApiJson(options): ApiJson<BookmarkListOptions>,
+) -> Response {
+    let (auth, header_session) = match auth_context(&service, &headers) {
+        Ok(value) => value,
+        Err(error) => return respond(Err(error)),
+    };
+    let session = pick_session(header_session, options.session_id.as_deref());
+    respond(
+        service
+            .bookmarks_list(&auth, session.as_deref(), options)
+            .await,
+    )
+}
+
+async fn bookmarks_remove(
+    State(service): State<Arc<ApiService>>,
+    headers: HeaderMap,
+    ApiJson(options): ApiJson<BookmarkRemoveOptions>,
+) -> Response {
+    let (auth, header_session) = match auth_context(&service, &headers) {
+        Ok(value) => value,
+        Err(error) => return respond(Err(error)),
+    };
+    let session = pick_session(header_session, options.session_id.as_deref());
+    respond(
+        service
+            .bookmarks_remove(&auth, session.as_deref(), options)
+            .await,
+    )
+}
+
+async fn downloads_add(
+    State(service): State<Arc<ApiService>>,
+    headers: HeaderMap,
+    ApiJson(options): ApiJson<DownloadAddOptions>,
+) -> Response {
+    let (auth, header_session) = match auth_context(&service, &headers) {
+        Ok(value) => value,
+        Err(error) => return respond(Err(error)),
+    };
+    let session = pick_session(header_session, options.session_id.as_deref());
+    respond(
+        service
+            .downloads_add(&auth, session.as_deref(), options)
+            .await,
+    )
+}
+
+async fn downloads_list(
+    State(service): State<Arc<ApiService>>,
+    headers: HeaderMap,
+    ApiJson(options): ApiJson<DownloadListOptions>,
+) -> Response {
+    let (auth, header_session) = match auth_context(&service, &headers) {
+        Ok(value) => value,
+        Err(error) => return respond(Err(error)),
+    };
+    let session = pick_session(header_session, options.session_id.as_deref());
+    respond(
+        service
+            .downloads_list(&auth, session.as_deref(), options)
+            .await,
+    )
+}
+
+async fn downloads_remove(
+    State(service): State<Arc<ApiService>>,
+    headers: HeaderMap,
+    ApiJson(options): ApiJson<DownloadRemoveOptions>,
+) -> Response {
+    let (auth, header_session) = match auth_context(&service, &headers) {
+        Ok(value) => value,
+        Err(error) => return respond(Err(error)),
+    };
+    let session = pick_session(header_session, options.session_id.as_deref());
+    respond(
+        service
+            .downloads_remove(&auth, session.as_deref(), options)
+            .await,
+    )
+}
+
+async fn downloads_clear(
+    State(service): State<Arc<ApiService>>,
+    headers: HeaderMap,
+    ApiJson(options): ApiJson<DownloadClearOptions>,
+) -> Response {
+    let (auth, header_session) = match auth_context(&service, &headers) {
+        Ok(value) => value,
+        Err(error) => return respond(Err(error)),
+    };
+    let session = pick_session(header_session, options.session_id.as_deref());
+    respond(
+        service
+            .downloads_clear(&auth, session.as_deref(), options)
             .await,
     )
 }

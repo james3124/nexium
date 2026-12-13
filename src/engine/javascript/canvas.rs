@@ -1,8 +1,12 @@
 //! A focused 2D canvas implementation for `<canvas>` elements.
 //!
-//! Supports rectangles, paths, arcs, transforms, save/restore, solid and
-//! gradient styles, text (`fillText`/`strokeText`/`measureText`) and image
-//! drawing from other canvases (and `data:` URL `<img>` sources).
+//! Supports rectangles, paths (including bezier/quadratic curves, ellipse,
+//! roundRect and arcTo), arcs, transforms, save/restore (including clip and
+//! shadow state), solid, gradient and pattern styles, text
+//! (`fillText`/`strokeText`/`measureText`), clipping, `getImageData` /
+//! `putImageData`, basic shadows (box-blur approximation — see
+//! `render_shadow`), and image drawing from other canvases (and `data:` URL
+//! `<img>` sources).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -10,6 +14,9 @@ use std::rc::Rc;
 
 use base64::Engine as _;
 use boa_engine::object::ObjectInitializer;
+use boa_engine::object::builtins::{
+    JsArrayBuffer, JsTypedArray, JsUint8Array, JsUint8ClampedArray,
+};
 use boa_engine::property::Attribute;
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, NativeFunction};
 use image::{Rgba, RgbaImage};
@@ -21,12 +28,60 @@ use crate::engine::text::FontSet;
 
 const CANVAS_NODE_KEY: &str = "__nexium_canvas_node";
 const GRADIENT_ID_KEY: &str = "__nexium_gradient_id";
+const PATTERN_ID_KEY: &str = "__nexium_pattern_id";
 
-/// A fill/stroke style: either a solid color or a live gradient.
+/// A fill/stroke style: a solid color, a live gradient, or a pattern tile.
 #[derive(Clone)]
 enum PaintStyle {
     Solid(Color),
     Gradient(Rc<RefCell<Gradient>>),
+    Pattern(Rc<CanvasPattern>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PatternRepetition {
+    Repeat,
+    RepeatX,
+    RepeatY,
+    NoRepeat,
+}
+
+/// Snapshot tile used by `createPattern`. The source image is copied at
+/// creation time (matching the observable behaviour scripts rely on for
+/// small tiles), so later mutations of the source canvas do not leak in.
+struct CanvasPattern {
+    id: u64,
+    image: RgbaImage,
+    repetition: PatternRepetition,
+}
+
+#[derive(Default)]
+struct PatternRegistry {
+    next_id: u64,
+    entries: HashMap<u64, Rc<CanvasPattern>>,
+}
+
+thread_local! {
+    static PATTERNS: RefCell<PatternRegistry> = RefCell::new(PatternRegistry { next_id: 1, entries: HashMap::new() });
+}
+
+fn register_pattern(image: RgbaImage, repetition: PatternRepetition) -> Rc<CanvasPattern> {
+    PATTERNS.with(|registry| {
+        let mut registry = registry.borrow_mut();
+        let id = registry.next_id;
+        registry.next_id += 1;
+        let pattern = Rc::new(CanvasPattern {
+            id,
+            image,
+            repetition,
+        });
+        registry.entries.insert(id, Rc::clone(&pattern));
+        pattern
+    })
+}
+
+fn lookup_pattern(id: u64) -> Option<Rc<CanvasPattern>> {
+    PATTERNS.with(|registry| registry.borrow().entries.get(&id).cloned())
 }
 
 impl PaintStyle {
@@ -35,6 +90,7 @@ impl PaintStyle {
         match self {
             PaintStyle::Solid(color) => *color,
             PaintStyle::Gradient(gradient) => gradient.borrow().first_color(),
+            PaintStyle::Pattern(_) => Color::TRANSPARENT,
         }
     }
 }
@@ -171,6 +227,147 @@ fn lerp_color(a: Color, b: Color, f: f32) -> Color {
     }
 }
 
+type Pt = (f32, f32);
+
+fn pt_mid(a: Pt, b: Pt) -> Pt {
+    ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5)
+}
+
+/// Perpendicular distance from `p` to the infinite line through `a`..`b`
+/// (distance to `a` when the chord is degenerate).
+fn pt_line_distance(p: Pt, a: Pt, b: Pt) -> f32 {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1e-9 {
+        let px = p.0 - a.0;
+        let py = p.1 - a.1;
+        (px * px + py * py).sqrt()
+    } else {
+        ((p.0 - a.0) * dy - (p.1 - a.1) * dx).abs() / len
+    }
+}
+
+/// Adaptive cubic flattening: subdivides (De Casteljau) until both control
+/// points are within `tolerance` of the chord or the depth cap is hit, then
+/// appends segment endpoints (excluding `p0`, which is already on the path).
+fn flatten_cubic(p0: Pt, p1: Pt, p2: Pt, p3: Pt, tolerance: f32, out: &mut Vec<Pt>, depth: u32) {
+    if depth >= 16
+        || (pt_line_distance(p1, p0, p3) <= tolerance && pt_line_distance(p2, p0, p3) <= tolerance)
+    {
+        out.push(p3);
+        return;
+    }
+    let q0 = pt_mid(p0, p1);
+    let q1 = pt_mid(p1, p2);
+    let q2 = pt_mid(p2, p3);
+    let r0 = pt_mid(q0, q1);
+    let r1 = pt_mid(q1, q2);
+    let m = pt_mid(r0, r1);
+    flatten_cubic(p0, q0, r0, m, tolerance, out, depth + 1);
+    flatten_cubic(m, r1, q2, p3, tolerance, out, depth + 1);
+}
+
+/// Adaptive quadratic flattening, same contract as [`flatten_cubic`].
+fn flatten_quadratic(p0: Pt, p1: Pt, p2: Pt, tolerance: f32, out: &mut Vec<Pt>, depth: u32) {
+    if depth >= 16 || pt_line_distance(p1, p0, p2) <= tolerance {
+        out.push(p2);
+        return;
+    }
+    let q0 = pt_mid(p0, p1);
+    let q1 = pt_mid(p1, p2);
+    let m = pt_mid(q0, q1);
+    flatten_quadratic(p0, q0, m, tolerance, out, depth + 1);
+    flatten_quadratic(m, q1, p2, tolerance, out, depth + 1);
+}
+
+/// Normalize an arc sweep per the canvas ellipse algorithm: clockwise
+/// (default, y-down) sweeps land in `[0, 2π]`, anticlockwise in `[-2π, 0]`.
+fn normalized_sweep(start: f32, end: f32, anticlockwise: bool) -> f32 {
+    let delta = end - start;
+    if !delta.is_finite() {
+        return 0.0;
+    }
+    let two_pi = std::f32::consts::TAU;
+    if anticlockwise {
+        if delta <= -two_pi {
+            -two_pi
+        } else {
+            -((-delta).rem_euclid(two_pi))
+        }
+    } else if delta >= two_pi {
+        two_pi
+    } else {
+        delta.rem_euclid(two_pi)
+    }
+}
+
+/// Sample a pattern tile at a user-space point. Tiling repeats from the
+/// user-space origin; non-repeated axes only paint inside `[0, tile)`.
+fn sample_pattern(pattern: &CanvasPattern, x: f32, y: f32) -> Color {
+    let w = pattern.image.width();
+    let h = pattern.image.height();
+    if w == 0 || h == 0 {
+        return Color::TRANSPARENT;
+    }
+    let (wf, hf) = (w as f32, h as f32);
+    let tx = match pattern.repetition {
+        PatternRepetition::Repeat | PatternRepetition::RepeatX => x.rem_euclid(wf),
+        _ => x,
+    };
+    let ty = match pattern.repetition {
+        PatternRepetition::Repeat | PatternRepetition::RepeatY => y.rem_euclid(hf),
+        _ => y,
+    };
+    if !(0.0..wf).contains(&tx) || !(0.0..hf).contains(&ty) {
+        return Color::TRANSPARENT;
+    }
+    let ix = (tx.floor() as u32).min(w - 1);
+    let iy = (ty.floor() as u32).min(h - 1);
+    let pixel = pattern.image.get_pixel(ix, iy);
+    Color::rgba(pixel[0], pixel[1], pixel[2], pixel[3])
+}
+
+/// One separable box-blur pass pair (horizontal then vertical) over a
+/// single-channel mask, zero-padded at the edges. Approximation of the
+/// Gaussian blur the spec mandates for `shadowBlur`.
+fn box_blur_mask(mask: &[u8], width: u32, height: u32, radius: i32) -> Vec<u8> {
+    if radius <= 0 || width == 0 || height == 0 {
+        return mask.to_vec();
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let r = radius as i32;
+    let kernel = (2 * r + 1) as f32;
+    let mut tmp = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = 0.0f32;
+            for k in -r..=r {
+                let sx = x as i32 + k;
+                if sx >= 0 && (sx as usize) < w {
+                    sum += mask[y * w + sx as usize] as f32;
+                }
+            }
+            tmp[y * w + x] = (sum / kernel).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    let mut out = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = 0.0f32;
+            for k in -r..=r {
+                let sy = y as i32 + k;
+                if sy >= 0 && (sy as usize) < h {
+                    sum += tmp[sy as usize * w + x] as f32;
+                }
+            }
+            out[y * w + x] = (sum / kernel).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
 #[derive(Default)]
 struct GradientRegistry {
     next_id: u64,
@@ -271,6 +468,13 @@ pub(crate) struct CanvasState {
     font: CanvasFont,
     text_align: TextAlign,
     text_baseline: TextBaseline,
+    /// Device-space coverage mask (`width * height` bytes, 0 or 255);
+    /// `None` means unclipped. Bounded by the capped canvas size.
+    clip_mask: Option<Rc<Vec<u8>>>,
+    shadow_color: Color,
+    shadow_offset_x: f32,
+    shadow_offset_y: f32,
+    shadow_blur: f32,
 }
 
 #[derive(Clone)]
@@ -283,6 +487,11 @@ struct SavedState {
     font: CanvasFont,
     text_align: TextAlign,
     text_baseline: TextBaseline,
+    clip_mask: Option<Rc<Vec<u8>>>,
+    shadow_color: Color,
+    shadow_offset_x: f32,
+    shadow_offset_y: f32,
+    shadow_blur: f32,
 }
 
 struct TextMetrics {
@@ -310,6 +519,11 @@ impl CanvasState {
             font: CanvasFont::default(),
             text_align: TextAlign::Start,
             text_baseline: TextBaseline::Alphabetic,
+            clip_mask: None,
+            shadow_color: Color::TRANSPARENT,
+            shadow_offset_x: 0.0,
+            shadow_offset_y: 0.0,
+            shadow_blur: 0.0,
         }
     }
 
@@ -333,12 +547,26 @@ impl CanvasState {
                 let (ux, uy) = self.unmap(px, py);
                 gradient.borrow().sample(ux, uy)
             }
+            PaintStyle::Pattern(pattern) => {
+                let (ux, uy) = self.unmap(px, py);
+                sample_pattern(pattern, ux, uy)
+            }
         }
     }
 
     fn blend(&mut self, x: i32, y: i32, color: Color, coverage: f32) {
         if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
             return;
+        }
+        let mut coverage = coverage;
+        if let Some(clip) = &self.clip_mask {
+            let idx = y as usize * self.width as usize + x as usize;
+            if let Some(&cov) = clip.get(idx) {
+                coverage *= cov as f32 / 255.0;
+                if coverage <= 0.0 {
+                    return;
+                }
+            }
         }
         let alpha = (color.a as f32 / 255.0) * coverage * self.alpha;
         if alpha <= 0.0 {
@@ -455,12 +683,383 @@ impl CanvasState {
         }
     }
 
-    fn arc(&mut self, cx: f32, cy: f32, radius: f32, start: f32, end: f32) {
-        let steps = ((radius.abs() * 4.0) as usize).clamp(12, 256);
+    fn arc_anticlockwise(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        start: f32,
+        end: f32,
+        anticlockwise: bool,
+    ) {
+        if radius < 0.0 || !radius.is_finite() {
+            return;
+        }
+        let sweep = normalized_sweep(start, end, anticlockwise);
+        self.append_elliptical_arc(cx, cy, radius, radius, 0.0, start, sweep);
+    }
+
+    /// Append points along an elliptical arc (used by `arc`, `ellipse`,
+    /// `arcTo` tangent arcs and `roundRect` corners). Segment count scales
+    /// with the arc length (~1 user unit per segment, clamped).
+    fn append_elliptical_arc(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        rotation: f32,
+        start: f32,
+        sweep: f32,
+    ) {
+        let point = |angle: f32| -> Pt {
+            let lx = angle.cos() * rx;
+            let ly = angle.sin() * ry;
+            let (cos_r, sin_r) = (rotation.cos(), rotation.sin());
+            (cx + lx * cos_r - ly * sin_r, cy + lx * sin_r + ly * cos_r)
+        };
+        if sweep.abs() < f32::EPSILON {
+            self.path.push(point(start));
+            return;
+        }
+        let max_r = rx.abs().max(ry.abs());
+        let full_steps = ((std::f32::consts::TAU * max_r).ceil() as i32).clamp(12, 512);
+        let steps = ((sweep.abs() / std::f32::consts::TAU) * full_steps as f32)
+            .ceil()
+            .max(1.0) as i32;
         for step in 0..=steps {
-            let angle = start + (end - start) * step as f32 / steps as f32;
-            self.path
-                .push((cx + angle.cos() * radius, cy + angle.sin() * radius));
+            let angle = start + sweep * step as f32 / steps as f32;
+            self.path.push(point(angle));
+        }
+    }
+
+    fn ellipse_path(
+        &mut self,
+        x: f32,
+        y: f32,
+        rx: f32,
+        ry: f32,
+        rotation: f32,
+        start: f32,
+        end: f32,
+        anticlockwise: bool,
+    ) {
+        if rx < 0.0 || ry < 0.0 || !rx.is_finite() || !ry.is_finite() {
+            return;
+        }
+        let sweep = normalized_sweep(start, end, anticlockwise);
+        self.append_elliptical_arc(x, y, rx, ry, rotation, start, sweep);
+    }
+
+    fn bezier_curve_to(&mut self, cp1x: f32, cp1y: f32, cp2x: f32, cp2y: f32, x: f32, y: f32) {
+        let Some(p0) = self.path.last().copied() else {
+            // No current point: `moveTo` semantics (start at the endpoint).
+            self.path.push((x, y));
+            return;
+        };
+        let mut points = Vec::new();
+        flatten_cubic(p0, (cp1x, cp1y), (cp2x, cp2y), (x, y), 0.25, &mut points, 0);
+        self.path.extend(points);
+    }
+
+    fn quadratic_curve_to(&mut self, cpx: f32, cpy: f32, x: f32, y: f32) {
+        let Some(p0) = self.path.last().copied() else {
+            self.path.push((x, y));
+            return;
+        };
+        let mut points = Vec::new();
+        flatten_quadratic(p0, (cpx, cpy), (x, y), 0.25, &mut points, 0);
+        self.path.extend(points);
+    }
+
+    fn start_new_subpath(&mut self) {
+        if self.path.len() > 1 {
+            self.subpaths.push(std::mem::take(&mut self.path));
+        } else {
+            self.path.clear();
+        }
+    }
+
+    fn round_rect_path(
+        &mut self,
+        mut x: f32,
+        mut y: f32,
+        mut w: f32,
+        mut h: f32,
+        corners: [(f32, f32); 4],
+    ) {
+        // corners: [top-left, top-right, bottom-right, bottom-left], (rx, ry)
+        let mut corners = corners;
+        for corner in &mut corners {
+            corner.0 = corner.0.max(0.0);
+            corner.1 = corner.1.max(0.0);
+        }
+        // Spec clamping: scale every radius down by the smallest factor
+        // that makes adjacent corner radii fit each side.
+        let (w_abs, h_abs) = (w.abs(), h.abs());
+        let mut factor = 1.0f32;
+        let check = |sum: f32, side: f32, factor: &mut f32| {
+            if sum > side && sum > 0.0 {
+                *factor = factor.min(side / sum);
+            }
+        };
+        check(corners[0].0 + corners[1].0, w_abs, &mut factor);
+        check(corners[1].1 + corners[2].1, h_abs, &mut factor);
+        check(corners[2].0 + corners[3].0, w_abs, &mut factor);
+        check(corners[3].1 + corners[0].1, h_abs, &mut factor);
+        if factor < 1.0 {
+            for corner in &mut corners {
+                corner.0 *= factor;
+                corner.1 *= factor;
+            }
+        }
+        // Normalize negative sizes by mirroring the affected corners.
+        if w < 0.0 {
+            x += w;
+            w = -w;
+            corners.swap(0, 1);
+            corners.swap(2, 3);
+        }
+        if h < 0.0 {
+            y += h;
+            h = -h;
+            corners.swap(0, 3);
+            corners.swap(1, 2);
+        }
+        self.start_new_subpath();
+        let [tl, tr, br, bl] = corners;
+        let half_pi = std::f32::consts::FRAC_PI_2;
+        self.path.push((x + tl.0, y));
+        // Top-right corner: -90deg .. 0deg
+        self.append_elliptical_arc(x + w - tr.0, y + tr.1, tr.0, tr.1, 0.0, -half_pi, half_pi);
+        // Bottom-right corner: 0deg .. 90deg
+        self.append_elliptical_arc(x + w - br.0, y + h - br.1, br.0, br.1, 0.0, 0.0, half_pi);
+        // Bottom-left corner: 90deg .. 180deg
+        self.append_elliptical_arc(x + bl.0, y + h - bl.1, bl.0, bl.1, 0.0, half_pi, half_pi);
+        // Top-left corner: 180deg .. 270deg (ends back at the start point)
+        self.append_elliptical_arc(
+            x + tl.0,
+            y + tl.1,
+            tl.0,
+            tl.1,
+            0.0,
+            std::f32::consts::PI,
+            half_pi,
+        );
+    }
+
+    fn arc_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, radius: f32) {
+        let Some(p0) = self.path.last().copied().or_else(|| {
+            self.subpaths
+                .last()
+                .and_then(|subpath| subpath.last().copied())
+        }) else {
+            // No current point: behaves as moveTo(control point) per spec.
+            self.path.push((x1, y1));
+            return;
+        };
+        if radius <= 0.0 || !radius.is_finite() {
+            self.path.push((x1, y1));
+            return;
+        }
+        let p1 = (x1, y1);
+        let u_raw = (p0.0 - p1.0, p0.1 - p1.1);
+        let v_raw = (x2 - p1.0, y2 - p1.1);
+        let u_len = (u_raw.0 * u_raw.0 + u_raw.1 * u_raw.1).sqrt();
+        let v_len = (v_raw.0 * v_raw.0 + v_raw.1 * v_raw.1).sqrt();
+        if u_len < 1e-9 || v_len < 1e-9 {
+            self.path.push(p1);
+            return;
+        }
+        let u = (u_raw.0 / u_len, u_raw.1 / u_len);
+        let v = (v_raw.0 / v_len, v_raw.1 / v_len);
+        let cross = u.0 * v.1 - u.1 * v.0;
+        let dot = (u.0 * v.0 + u.1 * v.1).clamp(-1.0, 1.0);
+        // Collinear (straight through or doubling back): line to p1.
+        if cross.abs() < 1e-9 || dot.abs() > 1.0 - 1e-9 {
+            self.path.push(p1);
+            return;
+        }
+        let theta = dot.acos(); // angle between u and v, in (0, pi)
+        let tangent_dist = radius / (theta * 0.5).tan();
+        let t1 = (p1.0 + u.0 * tangent_dist, p1.1 + u.1 * tangent_dist);
+        let bisector = (u.0 + v.0, u.1 + v.1);
+        let b_len = (bisector.0 * bisector.0 + bisector.1 * bisector.1).sqrt();
+        let centre_dist = radius / (theta * 0.5).sin();
+        let centre = (
+            p1.0 + bisector.0 / b_len * centre_dist,
+            p1.1 + bisector.1 / b_len * centre_dist,
+        );
+        let start_angle = (t1.1 - centre.1).atan2(t1.0 - centre.0);
+        // Sweep magnitude is pi - theta; its sign opposes the u->v cross
+        // product (turning from the incoming tangent to the outgoing one).
+        let sweep = -cross.signum() * (std::f32::consts::PI - theta);
+        self.append_elliptical_arc(centre.0, centre.1, radius, radius, 0.0, start_angle, sweep);
+    }
+
+    /// Snapshot of the current path (including `subpaths`) without clearing
+    /// it, for `clip()`.
+    fn current_paths_snapshot(&self) -> Vec<Vec<Pt>> {
+        let mut paths = self.subpaths.clone();
+        if self.path.len() > 1 {
+            paths.push(self.path.clone());
+        }
+        paths
+    }
+
+    /// Rasterise paths to a device-space coverage mask (0/255). User-space
+    /// points are mapped through the current transform; each subpath is
+    /// implicitly closed. `evenodd` selects the fill rule.
+    fn rasterize_path_mask(&self, paths: &[Vec<Pt>], evenodd: bool) -> Vec<u8> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let mut mask = vec![0u8; w * h];
+        let mapped: Vec<Vec<Pt>> = paths
+            .iter()
+            .map(|subpath| subpath.iter().map(|&(x, y)| self.map(x, y)).collect())
+            .collect();
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for subpath in &mapped {
+            for &(_, y) in subpath {
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+        if !min_y.is_finite() {
+            return mask;
+        }
+        let y_start = (min_y.floor() as i32).max(0);
+        let y_end = (max_y.ceil() as i32).min(h as i32);
+        for row in y_start..y_end {
+            let scan = row as f32 + 0.5;
+            let mut crossings: Vec<(f32, i32)> = Vec::new();
+            for subpath in &mapped {
+                if subpath.len() < 2 {
+                    continue;
+                }
+                for i in 0..subpath.len() {
+                    let (x1, y1) = subpath[i];
+                    let (x2, y2) = subpath[(i + 1) % subpath.len()];
+                    if (y1 <= scan && y2 > scan) || (y2 <= scan && y1 > scan) {
+                        let x = x1 + (scan - y1) / (y2 - y1) * (x2 - x1);
+                        let winding = if y2 > y1 { 1 } else { -1 };
+                        crossings.push((x, winding));
+                    }
+                }
+            }
+            if crossings.len() < 2 {
+                continue;
+            }
+            crossings.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let mut intervals: Vec<(f32, f32)> = Vec::new();
+            if evenodd {
+                for pair in crossings.chunks(2) {
+                    if let [(left, _), (right, _)] = pair {
+                        intervals.push((*left, *right));
+                    }
+                }
+            } else {
+                let mut winding: i32 = 0;
+                for i in 0..crossings.len().saturating_sub(1) {
+                    winding += crossings[i].1;
+                    if winding != 0 {
+                        intervals.push((crossings[i].0, crossings[i + 1].0));
+                    }
+                }
+            }
+            for (left, right) in intervals {
+                let x_start = (left.floor() as i32).max(0);
+                let x_end = (right.ceil() as i32).min(w as i32);
+                for x in x_start..x_end {
+                    mask[row as usize * w + x as usize] = 255;
+                }
+            }
+        }
+        mask
+    }
+
+    fn apply_clip(&mut self, evenodd: bool) {
+        let paths = self.current_paths_snapshot();
+        let mut mask = self.rasterize_path_mask(&paths, evenodd);
+        if let Some(existing) = &self.clip_mask {
+            for (slot, &cov) in mask.iter_mut().zip(existing.iter()) {
+                *slot = (*slot).min(cov);
+            }
+        }
+        self.clip_mask = Some(Rc::new(mask));
+    }
+
+    fn shadow_active(&self) -> bool {
+        self.shadow_color.a > 0
+    }
+
+    /// Render `render` into a blank image, capture its alpha as a mask,
+    /// restore the canvas, then composite the (box-blurred, offset) mask as
+    /// the shadow. Approximation: the silhouette is the opaque shape mask
+    /// regardless of the paint's own alpha, blur is a box blur whose radius
+    /// is `shadowBlur` (scaled by the transform), and offsets are scaled
+    /// but not translated by the transform.
+    fn render_shadow<F>(&mut self, render: F)
+    where
+        F: FnOnce(&mut Self),
+    {
+        if !self.shadow_active() {
+            return;
+        }
+        let blank =
+            RgbaImage::from_pixel(self.width.max(1), self.height.max(1), Rgba([0, 0, 0, 0]));
+        let original = std::mem::replace(&mut self.image, blank);
+        let original_clip = self.clip_mask.take();
+        let original_alpha = self.alpha;
+        self.alpha = 1.0;
+        render(self);
+        let mut mask = vec![0u8; (self.width * self.height) as usize];
+        for (idx, chunk) in self.image.as_raw().chunks_exact(4).enumerate() {
+            if let Some(slot) = mask.get_mut(idx) {
+                *slot = chunk[3];
+            }
+        }
+        self.image = original;
+        self.clip_mask = original_clip;
+        self.alpha = original_alpha;
+        self.composite_shadow(&mask);
+    }
+
+    fn composite_shadow(&mut self, mask: &[u8]) {
+        if self.shadow_color.a == 0 {
+            return;
+        }
+        let scale_x = self.transform.2.abs();
+        let scale_y = self.transform.3.abs();
+        let blur_scale = (scale_x + scale_y) * 0.5;
+        let radius = ((self.shadow_blur.max(0.0) * blur_scale).round() as i32).clamp(0, 64);
+        let blurred = if radius > 0 {
+            box_blur_mask(mask, self.width, self.height, radius)
+        } else {
+            mask.to_vec()
+        };
+        let dx = (self.shadow_offset_x * scale_x).round() as i32;
+        let dy = (self.shadow_offset_y * scale_y).round() as i32;
+        let color = self.shadow_color;
+        let w = self.width as i32;
+        let h = self.height as i32;
+        for y in 0..h {
+            let src_y = y - dy;
+            if src_y < 0 || src_y >= h {
+                continue;
+            }
+            for x in 0..w {
+                let src_x = x - dx;
+                if src_x < 0 || src_x >= w {
+                    continue;
+                }
+                let cov = blurred[src_y as usize * self.width as usize + src_x as usize];
+                if cov == 0 {
+                    continue;
+                }
+                self.blend(x, y, color, cov as f32 / 255.0);
+            }
         }
     }
 
@@ -784,6 +1383,15 @@ fn build_context(node: NodeId, context: &mut Context) -> JsResult<JsObject> {
         ("closePath", js_close_path),
         ("rect", js_rect),
         ("arc", js_arc),
+        ("ellipse", js_ellipse),
+        ("bezierCurveTo", js_bezier_curve_to),
+        ("quadraticCurveTo", js_quadratic_curve_to),
+        ("roundRect", js_round_rect),
+        ("arcTo", js_arc_to),
+        ("clip", js_clip),
+        ("getImageData", js_get_image_data),
+        ("putImageData", js_put_image_data),
+        ("createPattern", js_create_pattern),
         ("fill", js_fill),
         ("stroke", js_stroke),
         ("save", js_save),
@@ -809,13 +1417,25 @@ fn build_context(node: NodeId, context: &mut Context) -> JsResult<JsObject> {
         &str,
         boa_engine::native_function::NativeFunctionPointer,
         boa_engine::native_function::NativeFunctionPointer,
-    ); 6] = [
+    ); 10] = [
         ("fillStyle", js_get_fill_style, js_set_fill_style),
         ("strokeStyle", js_get_stroke_style, js_set_stroke_style),
         ("lineWidth", js_get_line_width, js_set_line_width),
         ("globalAlpha", js_get_alpha, js_set_alpha),
         ("font", js_get_font, js_set_font),
         ("textAlign", js_get_text_align, js_set_text_align),
+        ("shadowColor", js_get_shadow_color, js_set_shadow_color),
+        (
+            "shadowOffsetX",
+            js_get_shadow_offset_x,
+            js_set_shadow_offset_x,
+        ),
+        (
+            "shadowOffsetY",
+            js_get_shadow_offset_y,
+            js_set_shadow_offset_y,
+        ),
+        ("shadowBlur", js_get_shadow_blur, js_set_shadow_blur),
     ];
     for (name, get, set) in accessors {
         object.accessor(
@@ -865,6 +1485,10 @@ fn js_fill_rect(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
     ) {
         with_canvas(this, context, |canvas| {
             let fill = canvas.fill.clone();
+            canvas.render_shadow(|canvas| {
+                let silhouette = PaintStyle::Solid(Color::WHITE);
+                canvas.fill_rect(x, y, width, height, &silhouette);
+            });
             canvas.fill_rect(x, y, width, height, &fill);
         });
     }
@@ -880,6 +1504,10 @@ fn js_stroke_rect(this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
     ) {
         with_canvas(this, context, |canvas| {
             let stroke = canvas.stroke.clone();
+            canvas.render_shadow(|canvas| {
+                let silhouette = PaintStyle::Solid(Color::WHITE);
+                canvas.stroke_rect(x, y, width, height, &silhouette);
+            });
             canvas.stroke_rect(x, y, width, height, &stroke);
         });
     }
@@ -966,6 +1594,10 @@ fn js_rect(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<
     Ok(JsValue::undefined())
 }
 
+fn bool_arg(args: &[JsValue], index: usize) -> bool {
+    args.get(index).is_some_and(JsValue::to_boolean)
+}
+
 fn js_arc(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     if let (Some(cx), Some(cy), Some(radius), Some(start), Some(end)) = (
         number_arg(args, 0),
@@ -974,10 +1606,162 @@ fn js_arc(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
         number_arg(args, 3),
         number_arg(args, 4),
     ) {
+        let anticlockwise = bool_arg(args, 5);
         with_canvas(this, context, |canvas| {
-            canvas.arc(cx, cy, radius, start, end)
+            canvas.arc_anticlockwise(cx, cy, radius, start, end, anticlockwise)
         });
     }
+    Ok(JsValue::undefined())
+}
+
+fn js_ellipse(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    if let (Some(x), Some(y), Some(rx), Some(ry), Some(start), Some(end)) = (
+        number_arg(args, 0),
+        number_arg(args, 1),
+        number_arg(args, 2),
+        number_arg(args, 3),
+        number_arg(args, 5),
+        number_arg(args, 6),
+    ) {
+        let rotation = number_arg(args, 4).unwrap_or(0.0);
+        let anticlockwise = bool_arg(args, 7);
+        with_canvas(this, context, |canvas| {
+            canvas.ellipse_path(x, y, rx, ry, rotation, start, end, anticlockwise);
+        });
+    }
+    Ok(JsValue::undefined())
+}
+
+fn js_bezier_curve_to(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    if let (Some(cp1x), Some(cp1y), Some(cp2x), Some(cp2y), Some(x), Some(y)) = (
+        number_arg(args, 0),
+        number_arg(args, 1),
+        number_arg(args, 2),
+        number_arg(args, 3),
+        number_arg(args, 4),
+        number_arg(args, 5),
+    ) {
+        with_canvas(this, context, |canvas| {
+            canvas.bezier_curve_to(cp1x, cp1y, cp2x, cp2y, x, y);
+        });
+    }
+    Ok(JsValue::undefined())
+}
+
+fn js_quadratic_curve_to(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    if let (Some(cpx), Some(cpy), Some(x), Some(y)) = (
+        number_arg(args, 0),
+        number_arg(args, 1),
+        number_arg(args, 2),
+        number_arg(args, 3),
+    ) {
+        with_canvas(this, context, |canvas| {
+            canvas.quadratic_curve_to(cpx, cpy, x, y);
+        });
+    }
+    Ok(JsValue::undefined())
+}
+
+/// Parse one corner radius: a number, or a `{x, y}` DOMPointInit object.
+fn parse_corner_radius(value: &JsValue, context: &mut Context) -> (f32, f32) {
+    if let Some(number) = value.as_number() {
+        let number = number as f32;
+        return (number, number);
+    }
+    if let Some(object) = value.as_object() {
+        let x = object
+            .get(JsString::from("x"), context)
+            .ok()
+            .and_then(|value| value.as_number())
+            .unwrap_or(0.0) as f32;
+        let y = object
+            .get(JsString::from("y"), context)
+            .ok()
+            .and_then(|value| value.as_number())
+            .unwrap_or(0.0) as f32;
+        return (x, y);
+    }
+    (0.0, 0.0)
+}
+
+/// Parse the `radii` argument of `roundRect`: a single number/{x,y}, or an
+/// array of 1-4 such values mapped with the CSS corner pattern
+/// (TL, TR+BL, BR for three; TL+BR, TR+BL for two).
+fn parse_round_rect_radii(value: Option<&JsValue>, context: &mut Context) -> [(f32, f32); 4] {
+    let Some(value) = value else {
+        return [(0.0, 0.0); 4];
+    };
+    if let Some(object) = value.as_object()
+        && let Some(length) = object
+            .get(JsString::from("length"), context)
+            .ok()
+            .and_then(|value| value.as_number())
+    {
+        let count = (length as i64).clamp(0, 4) as usize;
+        let mut entries: Vec<(f32, f32)> = Vec::new();
+        for index in 0..count {
+            match object.get(index, context) {
+                Ok(entry) => entries.push(parse_corner_radius(&entry, context)),
+                Err(_) => entries.push((0.0, 0.0)),
+            }
+        }
+        return match entries.as_slice() {
+            [] => [(0.0, 0.0); 4],
+            [only] => [*only; 4],
+            [first, second] => [*first, *second, *first, *second],
+            [first, second, third] => [*first, *second, *third, *second],
+            [first, second, third, fourth] => [*first, *second, *third, *fourth],
+            _ => [(0.0, 0.0); 4],
+        };
+    }
+    let corner = parse_corner_radius(value, context);
+    [corner; 4]
+}
+
+fn js_round_rect(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    if let (Some(x), Some(y), Some(width), Some(height)) = (
+        number_arg(args, 0),
+        number_arg(args, 1),
+        number_arg(args, 2),
+        number_arg(args, 3),
+    ) {
+        let corners = parse_round_rect_radii(args.get(4), context);
+        with_canvas(this, context, |canvas| {
+            canvas.round_rect_path(x, y, width, height, corners);
+        });
+    }
+    Ok(JsValue::undefined())
+}
+
+fn js_arc_to(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    if let (Some(x1), Some(y1), Some(x2), Some(y2), Some(radius)) = (
+        number_arg(args, 0),
+        number_arg(args, 1),
+        number_arg(args, 2),
+        number_arg(args, 3),
+        number_arg(args, 4),
+    ) {
+        with_canvas(this, context, |canvas| {
+            canvas.arc_to(x1, y1, x2, y2, radius);
+        });
+    }
+    Ok(JsValue::undefined())
+}
+
+fn js_clip(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let evenodd = string_arg(args, 0, context)
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("evenodd"));
+    with_canvas(this, context, |canvas| {
+        canvas.apply_clip(evenodd);
+    });
     Ok(JsValue::undefined())
 }
 
@@ -985,6 +1769,12 @@ fn js_fill(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult
     with_canvas(this, context, |canvas| {
         let paths = canvas.flush_path();
         let fill = canvas.fill.clone();
+        canvas.render_shadow(|canvas| {
+            let silhouette = PaintStyle::Solid(Color::WHITE);
+            for path in &paths {
+                canvas.fill_polygon(path, &silhouette);
+            }
+        });
         for path in paths {
             canvas.fill_polygon(&path, &fill);
         }
@@ -996,6 +1786,12 @@ fn js_stroke(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResu
     with_canvas(this, context, |canvas| {
         let paths = canvas.flush_path();
         let stroke = canvas.stroke.clone();
+        canvas.render_shadow(|canvas| {
+            let silhouette = PaintStyle::Solid(Color::WHITE);
+            for path in &paths {
+                canvas.stroke_polyline(path, &silhouette);
+            }
+        });
         for path in paths {
             canvas.stroke_polyline(&path, &stroke);
         }
@@ -1014,6 +1810,11 @@ fn js_save(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult
             font: canvas.font.clone(),
             text_align: canvas.text_align,
             text_baseline: canvas.text_baseline,
+            clip_mask: canvas.clip_mask.clone(),
+            shadow_color: canvas.shadow_color,
+            shadow_offset_x: canvas.shadow_offset_x,
+            shadow_offset_y: canvas.shadow_offset_y,
+            shadow_blur: canvas.shadow_blur,
         });
     });
     Ok(JsValue::undefined())
@@ -1030,6 +1831,11 @@ fn js_restore(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsRes
             canvas.font = saved.font;
             canvas.text_align = saved.text_align;
             canvas.text_baseline = saved.text_baseline;
+            canvas.clip_mask = saved.clip_mask;
+            canvas.shadow_color = saved.shadow_color;
+            canvas.shadow_offset_x = saved.shadow_offset_x;
+            canvas.shadow_offset_y = saved.shadow_offset_y;
+            canvas.shadow_blur = saved.shadow_blur;
         }
     });
     Ok(JsValue::undefined())
@@ -1075,7 +1881,13 @@ fn js_fill_text(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
     if let (Some(x), Some(y)) = (number_arg(args, 1), number_arg(args, 2)) {
         with_canvas(this, context, |canvas| {
             let fill = canvas.fill.clone();
-            with_fonts(|fonts| canvas.draw_text(fonts, &text, x, y, &fill, false));
+            with_fonts(|fonts| {
+                canvas.render_shadow(|canvas| {
+                    let silhouette = PaintStyle::Solid(Color::WHITE);
+                    canvas.draw_text(fonts, &text, x, y, &silhouette, false);
+                });
+                canvas.draw_text(fonts, &text, x, y, &fill, false);
+            });
         });
     }
     Ok(JsValue::undefined())
@@ -1086,7 +1898,13 @@ fn js_stroke_text(this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
     if let (Some(x), Some(y)) = (number_arg(args, 1), number_arg(args, 2)) {
         with_canvas(this, context, |canvas| {
             let stroke = canvas.stroke.clone();
-            with_fonts(|fonts| canvas.draw_text(fonts, &text, x, y, &stroke, true));
+            with_fonts(|fonts| {
+                canvas.render_shadow(|canvas| {
+                    let silhouette = PaintStyle::Solid(Color::WHITE);
+                    canvas.draw_text(fonts, &text, x, y, &silhouette, true);
+                });
+                canvas.draw_text(fonts, &text, x, y, &stroke, true);
+            });
         });
     }
     Ok(JsValue::undefined())
@@ -1259,6 +2077,280 @@ fn decode_data_url_image(src: &str) -> Option<RgbaImage> {
         .map(|image| image.to_rgba8())
 }
 
+/// Read raw bytes from a typed array (any 8-bit kind, via its buffer) or a
+/// plain array-like object with a `length`.
+fn bytes_from_object(object: &JsObject, context: &mut Context) -> Option<Vec<u8>> {
+    if let Ok(array) = JsUint8Array::from_object(object.clone())
+        && let Ok(bytes) = array.to_vec(context)
+    {
+        return Some(bytes);
+    }
+    if let Ok(array) = JsTypedArray::from_object(object.clone()) {
+        if let Ok(buffer_value) = array.buffer(context)
+            && let Some(buffer_object) = buffer_value.as_object()
+            && let Ok(buffer) = JsArrayBuffer::from_object(buffer_object)
+            && let Some(all) = buffer.to_vec()
+        {
+            let offset = array.byte_offset(context).unwrap_or(0);
+            let length = array.byte_length(context).unwrap_or(0);
+            return all.get(offset..offset + length).map(|slice| slice.to_vec());
+        }
+        // Uint8ClampedArray and friends also expose indexed access.
+        if let Ok(clamped) = JsUint8ClampedArray::from_object(object.clone()) {
+            let bytes: Vec<u8> = clamped.iter(context).collect();
+            return Some(bytes);
+        }
+    }
+    let length = object
+        .get(JsString::from("length"), context)
+        .ok()?
+        .as_number()? as usize;
+    if length > 64 * 1024 * 1024 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(length);
+    for index in 0..length {
+        let item = object.get(index, context).ok()?;
+        let number = item.as_number().unwrap_or(0.0);
+        bytes.push(number.round().clamp(0.0, 255.0) as u8);
+    }
+    Some(bytes)
+}
+
+/// Extract `(width, height, rgba_bytes)` from an `ImageData`-shaped value
+/// (an object with numeric `width`/`height` and an array-like `data`).
+/// Short data is zero-padded as the spec requires for well-formed inputs.
+fn read_image_data(value: &JsValue, context: &mut Context) -> Option<(u32, u32, Vec<u8>)> {
+    let object = value.as_object()?;
+    let width = object
+        .get(JsString::from("width"), context)
+        .ok()?
+        .as_number()? as i64;
+    let height = object
+        .get(JsString::from("height"), context)
+        .ok()?
+        .as_number()? as i64;
+    if width <= 0 || height <= 0 || width > 16384 || height > 16384 {
+        return None;
+    }
+    let data = object.get(JsString::from("data"), context).ok()?;
+    let data_object = data.as_object()?;
+    let mut bytes = bytes_from_object(&data_object, context)?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    bytes.resize(expected, 0);
+    Some((width as u32, height as u32, bytes))
+}
+
+fn make_image_data_object(
+    width: u32,
+    height: u32,
+    bytes: Vec<u8>,
+    context: &mut Context,
+) -> JsResult<JsObject> {
+    let data = JsUint8ClampedArray::from_iter(bytes.into_iter(), context)?;
+    let mut object = ObjectInitializer::new(context);
+    object.property(
+        JsString::from("width"),
+        JsValue::from(width as f64),
+        Attribute::all(),
+    );
+    object.property(
+        JsString::from("height"),
+        JsValue::from(height as f64),
+        Attribute::all(),
+    );
+    object.property(
+        JsString::from("data"),
+        JsValue::from(data),
+        Attribute::all(),
+    );
+    object.property(
+        JsString::from("colorSpace"),
+        js_string_value("srgb"),
+        Attribute::all(),
+    );
+    Ok(object.build())
+}
+
+fn trunc_i32(value: f32) -> i32 {
+    if value.is_nan() || value.is_infinite() {
+        0
+    } else {
+        value.trunc().clamp(i32::MIN as f32, i32::MAX as f32) as i32
+    }
+}
+
+fn js_get_image_data(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let mut sx = trunc_i32(number_arg(args, 0).unwrap_or(0.0));
+    let mut sy = trunc_i32(number_arg(args, 1).unwrap_or(0.0));
+    let mut sw = trunc_i32(number_arg(args, 2).unwrap_or(0.0));
+    let mut sh = trunc_i32(number_arg(args, 3).unwrap_or(0.0));
+    if sw < 0 {
+        sx += sw;
+        sw = -sw;
+    }
+    if sh < 0 {
+        sy += sh;
+        sh = -sh;
+    }
+    // Bound the allocation for absurd rectangles (canvas itself is capped
+    // at 4096x4096 by construction).
+    let max_pixels: i64 = 16 * 1024 * 1024;
+    if (sw as i64) * (sh as i64) > max_pixels && sw > 0 {
+        sh = (max_pixels / sw as i64) as i32;
+    }
+    let (width_u, height_u) = (sw.max(0) as u32, sh.max(0) as u32);
+    let extracted = with_canvas(this, context, |canvas| {
+        let mut bytes = vec![0u8; (width_u as usize) * (height_u as usize) * 4];
+        for row in 0..height_u as i32 {
+            let src_y = sy + row;
+            if src_y < 0 || src_y >= canvas.height as i32 {
+                continue;
+            }
+            for col in 0..width_u as i32 {
+                let src_x = sx + col;
+                if src_x < 0 || src_x >= canvas.width as i32 {
+                    continue;
+                }
+                let pixel = canvas.image.get_pixel(src_x as u32, src_y as u32);
+                let offset = ((row as u32 * width_u + col as u32) * 4) as usize;
+                bytes[offset..offset + 4].copy_from_slice(&pixel.0);
+            }
+        }
+        bytes
+    });
+    let bytes = extracted.unwrap_or_default();
+    Ok(JsValue::from(make_image_data_object(
+        width_u, height_u, bytes, context,
+    )?))
+}
+
+fn js_put_image_data(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let Some(value) = args.first() else {
+        return Ok(JsValue::undefined());
+    };
+    let Some((img_w, img_h, bytes)) = read_image_data(value, context) else {
+        return Ok(JsValue::undefined());
+    };
+    let dx = trunc_i32(number_arg(args, 1).unwrap_or(0.0));
+    let dy = trunc_i32(number_arg(args, 2).unwrap_or(0.0));
+    let mut dirty_x = trunc_i32(number_arg(args, 3).unwrap_or(0.0));
+    let mut dirty_y = trunc_i32(number_arg(args, 4).unwrap_or(0.0));
+    let mut dirty_w = trunc_i32(number_arg(args, 5).unwrap_or(img_w as f32));
+    let mut dirty_h = trunc_i32(number_arg(args, 6).unwrap_or(img_h as f32));
+    if dirty_w < 0 {
+        dirty_x += dirty_w;
+        dirty_w = -dirty_w;
+    }
+    if dirty_h < 0 {
+        dirty_y += dirty_h;
+        dirty_h = -dirty_h;
+    }
+    // Intersect the dirty rectangle with the image rectangle.
+    let src_x0 = dirty_x.max(0);
+    let src_y0 = dirty_y.max(0);
+    let src_x1 = (dirty_x + dirty_w).min(img_w as i32);
+    let src_y1 = (dirty_y + dirty_h).min(img_h as i32);
+    if src_x1 <= src_x0 || src_y1 <= src_y0 {
+        return Ok(JsValue::undefined());
+    }
+    let dest_x0 = dx + (src_x0 - dirty_x);
+    let dest_y0 = dy + (src_y0 - dirty_y);
+    with_canvas(this, context, |canvas| {
+        for src_y in src_y0..src_y1 {
+            let dest_y = dest_y0 + (src_y - src_y0);
+            if dest_y < 0 || dest_y >= canvas.height as i32 {
+                continue;
+            }
+            for src_x in src_x0..src_x1 {
+                let dest_x = dest_x0 + (src_x - src_x0);
+                if dest_x < 0 || dest_x >= canvas.width as i32 {
+                    continue;
+                }
+                let offset = ((src_y as u32 * img_w + src_x as u32) * 4) as usize;
+                let Some(rgba) = bytes.get(offset..offset + 4) else {
+                    continue;
+                };
+                // putImageData replaces pixels directly: no blending, and
+                // (per spec) no transform, clip or globalAlpha applies.
+                canvas.image.put_pixel(
+                    dest_x as u32,
+                    dest_y as u32,
+                    Rgba([rgba[0], rgba[1], rgba[2], rgba[3]]),
+                );
+            }
+        }
+    });
+    Ok(JsValue::undefined())
+}
+
+fn pattern_object(pattern: &CanvasPattern, context: &mut Context) -> JsObject {
+    let realm = context.realm().clone();
+    let mut object = ObjectInitializer::new(context);
+    object.property(
+        JsString::from(PATTERN_ID_KEY),
+        JsValue::from(pattern.id as f64),
+        Attribute::empty(),
+    );
+    object.property(
+        JsString::from("setTransform"),
+        NativeFunction::from_fn_ptr(js_pattern_set_transform).to_js_function(&realm),
+        Attribute::all(),
+    );
+    object.build()
+}
+
+/// `CanvasPattern.setTransform` is accepted and ignored: patterns are
+/// sampled in user space, so a pattern transform would only re-anchor the
+/// tile origin, which this implementation does not model.
+fn js_pattern_set_transform(
+    this: &JsValue,
+    _args: &[JsValue],
+    _context: &mut Context,
+) -> JsResult<JsValue> {
+    Ok(this.clone())
+}
+
+fn js_create_pattern(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let _ = this;
+    let Some(value) = args.first() else {
+        return Ok(JsValue::null());
+    };
+    // Prefer an ImageData-shaped source when present; otherwise fall back
+    // to canvas / <img> element sources via the drawImage plumbing.
+    let image = if let Some(object) = value.as_object()
+        && object
+            .get(JsString::from("data"), context)
+            .is_ok_and(|value| !value.is_undefined())
+        && let Some((width, height, bytes)) = read_image_data(value, context)
+    {
+        RgbaImage::from_raw(width, height, bytes)
+    } else {
+        image_from_source(value, context)
+    };
+    let Some(image) = image else {
+        return Ok(JsValue::null());
+    };
+    if image.width() == 0 || image.height() == 0 {
+        return Ok(JsValue::null());
+    }
+    let repetition = match string_arg(args, 1, context)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "no-repeat" => PatternRepetition::NoRepeat,
+        "repeat-x" => PatternRepetition::RepeatX,
+        "repeat-y" => PatternRepetition::RepeatY,
+        _ => PatternRepetition::Repeat,
+    };
+    let pattern = register_pattern(image, repetition);
+    Ok(JsValue::from(pattern_object(&pattern, context)))
+}
+
 fn js_draw_image(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let Some(source) = args
         .first()
@@ -1307,6 +2399,9 @@ fn js_draw_image(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
         )
     };
     with_canvas(this, context, |canvas| {
+        canvas.render_shadow(|canvas| {
+            canvas.draw_image(&source, sx, sy, sw, sh, dx, dy, dw, dh);
+        });
         canvas.draw_image(&source, sx, sy, sw, sh, dx, dy, dw, dh);
     });
     Ok(JsValue::undefined())
@@ -1363,12 +2458,25 @@ fn png_bytes(image: &RgbaImage) -> Option<Vec<u8>> {
 
 fn style_from_value(value: &JsValue, context: &mut Context) -> Option<PaintStyle> {
     if let Some(object) = value.as_object() {
-        let id = object
+        if let Some(id) = object
             .get(JsString::from(GRADIENT_ID_KEY), context)
-            .ok()?
-            .as_number()?;
-        let gradient = lookup_gradient(id as u64)?;
-        return Some(PaintStyle::Gradient(gradient));
+            .ok()
+            .and_then(|value| value.as_number())
+            && let Some(gradient) = lookup_gradient(id as u64)
+        {
+            return Some(PaintStyle::Gradient(gradient));
+        }
+        if let Some(id) = object
+            .get(JsString::from(PATTERN_ID_KEY), context)
+            .ok()
+            .and_then(|value| value.as_number())
+            && let Some(pattern) = lookup_pattern(id as u64)
+        {
+            return Some(PaintStyle::Pattern(pattern));
+        }
+        // Pattern/gradient objects are handled above; other objects are
+        // not valid styles and fall through to the string attempt, which
+        // will simply fail to parse.
     }
     let text = value.to_string(context).ok()?.to_std_string_escaped();
     parse_color(&text).map(PaintStyle::Solid)
@@ -1383,6 +2491,7 @@ fn style_value(paint: &PaintStyle, context: &mut Context) -> JsValue {
             let id = gradient.borrow().id;
             JsValue::from(gradient_object(id, context))
         }
+        PaintStyle::Pattern(pattern) => JsValue::from(pattern_object(pattern, context)),
     }
 }
 
@@ -1545,6 +2654,105 @@ fn js_set_text_baseline(
         _ => return Ok(JsValue::undefined()),
     };
     with_canvas(this, context, |canvas| canvas.text_baseline = baseline);
+    Ok(JsValue::undefined())
+}
+
+fn js_get_shadow_color(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let color =
+        with_canvas(this, context, |canvas| canvas.shadow_color).unwrap_or(Color::TRANSPARENT);
+    if color.a == 255 {
+        return Ok(js_string_value(&format!(
+            "#{:02x}{:02x}{:02x}",
+            color.r, color.g, color.b
+        )));
+    }
+    let alpha = format!("{:.3}", color.a as f32 / 255.0);
+    let alpha = alpha.trim_end_matches('0').trim_end_matches('.');
+    Ok(js_string_value(&format!(
+        "rgba({}, {}, {}, {})",
+        color.r, color.g, color.b, alpha
+    )))
+}
+
+fn js_set_shadow_color(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(value) = string_arg(args, 0, context).and_then(|value| parse_color(&value)) else {
+        return Ok(JsValue::undefined());
+    };
+    with_canvas(this, context, |canvas| canvas.shadow_color = value);
+    Ok(JsValue::undefined())
+}
+
+fn js_get_shadow_offset_x(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let value = with_canvas(this, context, |canvas| canvas.shadow_offset_x).unwrap_or(0.0);
+    Ok(JsValue::from(value as f64))
+}
+
+fn js_set_shadow_offset_x(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    if let Some(value) = number_arg(args, 0)
+        && value.is_finite()
+    {
+        with_canvas(this, context, |canvas| canvas.shadow_offset_x = value);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn js_get_shadow_offset_y(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let value = with_canvas(this, context, |canvas| canvas.shadow_offset_y).unwrap_or(0.0);
+    Ok(JsValue::from(value as f64))
+}
+
+fn js_set_shadow_offset_y(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    if let Some(value) = number_arg(args, 0)
+        && value.is_finite()
+    {
+        with_canvas(this, context, |canvas| canvas.shadow_offset_y = value);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn js_get_shadow_blur(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let value = with_canvas(this, context, |canvas| canvas.shadow_blur).unwrap_or(0.0);
+    Ok(JsValue::from(value as f64))
+}
+
+fn js_set_shadow_blur(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    if let Some(value) = number_arg(args, 0)
+        && value.is_finite()
+    {
+        with_canvas(this, context, |canvas| canvas.shadow_blur = value.max(0.0));
+    }
     Ok(JsValue::undefined())
 }
 

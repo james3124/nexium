@@ -5,11 +5,12 @@ use std::collections::HashMap;
 use super::parser::ComponentValue;
 use super::values::{
     AlignContent, AlignItems, AlignSelf, BackgroundRepeat, BackgroundSize, BackgroundSizeMode,
-    BorderStyle, BoxSizing, Clear, Color, Display, Edges, FlexDirection, FlexWrap, Float,
-    FontStyle, GridAutoFlow, GridPlacement, GridTrack, JustifyContent, Length, LineHeight,
-    ListStyleType, Overflow, PaintColor, Position, TableLayout, TextAlign, TextDecoration,
-    Transform, Viewport, Visibility, WhiteSpace, expand_four, ident, number, parse_color,
-    parse_font_size_keyword, parse_length, parse_lengths, parse_url, percentage, significant,
+    BorderStyle, BoxShadow, BoxSizing, Clear, Color, Display, Edges, FlexDirection, FlexWrap,
+    Float, FontStyle, GridAutoFlow, GridPlacement, GridTrack, GridTrackList, JustifyContent,
+    Length, LineHeight, ListStyleType, Overflow, PaintColor, Position, TableLayout, TextAlign,
+    TextDecoration, Transform, Viewport, Visibility, WhiteSpace, expand_four, ident, number,
+    parse_box_shadow_list, parse_color, parse_font_size_keyword, parse_length, parse_lengths,
+    parse_url, percentage, significant,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -26,6 +27,7 @@ pub enum PropertyId {
     BackgroundSize,
     BackgroundPosition,
     Transform,
+    BoxShadow,
     BorderRadius,
     FontSize,
     FontWeight,
@@ -81,6 +83,7 @@ pub enum PropertyId {
     ColumnGap,
     GridTemplateColumns,
     GridTemplateRows,
+    GridTemplateAreas,
     GridAutoColumns,
     GridAutoRows,
     GridAutoFlow,
@@ -155,8 +158,9 @@ pub enum PropertyValue {
     FlexBasis(Length),
     RowGap(Length),
     ColumnGap(Length),
-    GridTemplateColumns(Vec<GridTrack>),
-    GridTemplateRows(Vec<GridTrack>),
+    GridTemplateColumns(GridTrackList),
+    GridTemplateRows(GridTrackList),
+    GridTemplateAreas(Vec<Vec<String>>),
     GridAutoColumns(GridTrack),
     GridAutoRows(GridTrack),
     GridAutoFlow(GridAutoFlow),
@@ -171,6 +175,7 @@ pub enum PropertyValue {
     Left(Length),
     ZIndex(i32),
     Transform(Transform),
+    BoxShadow(Vec<BoxShadow>),
     FontFamily(String),
     Content(ContentValue),
 }
@@ -302,6 +307,14 @@ pub struct ComputedStyle {
     pub column_gap: Length,
     pub grid_template_columns: Vec<GridTrack>,
     pub grid_template_rows: Vec<GridTrack>,
+    /// Custom line names for `grid-template-columns`: one entry per
+    /// grid line (`tracks.len() + 1` when the template is well formed).
+    pub grid_template_column_line_names: Vec<Vec<String>>,
+    /// Custom line names for `grid-template-rows`, as above.
+    pub grid_template_row_line_names: Vec<Vec<String>>,
+    /// Validated `grid-template-areas` rows (empty string = null
+    /// cell); empty means `none`/absent or an invalid declaration.
+    pub grid_template_areas: Vec<Vec<String>>,
     pub grid_auto_columns: GridTrack,
     pub grid_auto_rows: GridTrack,
     pub grid_auto_flow: GridAutoFlow,
@@ -316,6 +329,9 @@ pub struct ComputedStyle {
     pub left: Length,
     pub z_index: i32,
     pub transform: Transform,
+    /// `box-shadow` layers in declaration order (first layer on top).
+    /// Not inherited; `none`/absent is an empty list.
+    pub box_shadows: Vec<BoxShadow>,
     pub font_family: String,
     pub content: Option<String>,
     pub content_parts: Option<ContentValue>,
@@ -384,6 +400,9 @@ impl ComputedStyle {
             column_gap: Length::Px(0.0),
             grid_template_columns: Vec::new(),
             grid_template_rows: Vec::new(),
+            grid_template_column_line_names: Vec::new(),
+            grid_template_row_line_names: Vec::new(),
+            grid_template_areas: Vec::new(),
             grid_auto_columns: GridTrack::Auto,
             grid_auto_rows: GridTrack::Auto,
             grid_auto_flow: GridAutoFlow::Row,
@@ -398,6 +417,7 @@ impl ComputedStyle {
             left: Length::Auto,
             z_index: 0,
             transform: Transform::default(),
+            box_shadows: Vec::new(),
             font_family: "sans-serif".to_owned(),
             content: None,
             content_parts: None,
@@ -550,17 +570,22 @@ impl ComputedStyle {
             PropertyValue::FlexBasis(basis) => self.flex_basis = *basis,
             PropertyValue::RowGap(gap) => self.row_gap = *gap,
             PropertyValue::ColumnGap(gap) => self.column_gap = *gap,
-            PropertyValue::GridTemplateColumns(tracks) => {
-                self.grid_template_columns = tracks.clone()
+            PropertyValue::GridTemplateColumns(list) => {
+                self.grid_template_columns = list.tracks.clone();
+                self.grid_template_column_line_names = list.line_names.clone();
             }
-            PropertyValue::GridTemplateRows(tracks) => self.grid_template_rows = tracks.clone(),
+            PropertyValue::GridTemplateRows(list) => {
+                self.grid_template_rows = list.tracks.clone();
+                self.grid_template_row_line_names = list.line_names.clone();
+            }
+            PropertyValue::GridTemplateAreas(rows) => self.grid_template_areas = rows.clone(),
             PropertyValue::GridAutoColumns(track) => self.grid_auto_columns = track.clone(),
             PropertyValue::GridAutoRows(track) => self.grid_auto_rows = track.clone(),
             PropertyValue::GridAutoFlow(flow) => self.grid_auto_flow = *flow,
-            PropertyValue::GridColumnStart(placement) => self.grid_column_start = *placement,
-            PropertyValue::GridColumnEnd(placement) => self.grid_column_end = *placement,
-            PropertyValue::GridRowStart(placement) => self.grid_row_start = *placement,
-            PropertyValue::GridRowEnd(placement) => self.grid_row_end = *placement,
+            PropertyValue::GridColumnStart(placement) => self.grid_column_start = placement.clone(),
+            PropertyValue::GridColumnEnd(placement) => self.grid_column_end = placement.clone(),
+            PropertyValue::GridRowStart(placement) => self.grid_row_start = placement.clone(),
+            PropertyValue::GridRowEnd(placement) => self.grid_row_end = placement.clone(),
             PropertyValue::Order(order) => self.order = *order,
             PropertyValue::Top(length) => self.top = *length,
             PropertyValue::Right(length) => self.right = *length,
@@ -568,6 +593,19 @@ impl ComputedStyle {
             PropertyValue::Left(length) => self.left = *length,
             PropertyValue::ZIndex(z_index) => self.z_index = *z_index,
             PropertyValue::Transform(transform) => self.transform = *transform,
+            PropertyValue::BoxShadow(shadows) => {
+                // Resolve currentColor now (the cascade applies `color`
+                // before other properties), so painters see a plain color.
+                let current_color = self.color;
+                self.box_shadows = shadows
+                    .iter()
+                    .map(|shadow| {
+                        let mut shadow = *shadow;
+                        shadow.color = PaintColor::Rgba(shadow.color.resolve(current_color));
+                        shadow
+                    })
+                    .collect();
+            }
             PropertyValue::FontFamily(family) => self.font_family = family.clone(),
             PropertyValue::Content(content) => self.content_parts = Some(content.clone()),
         }
@@ -1245,18 +1283,26 @@ pub fn expand_declaration(
             }
         }
         "grid-template-columns" => {
-            if let Some(tracks) = parse_grid_tracks(&sig) {
+            if let Some(list) = parse_grid_tracks(&sig) {
                 out.push((
                     PropertyId::GridTemplateColumns,
-                    PropertyValue::GridTemplateColumns(tracks),
+                    PropertyValue::GridTemplateColumns(list),
                 ));
             }
         }
         "grid-template-rows" => {
-            if let Some(tracks) = parse_grid_tracks(&sig) {
+            if let Some(list) = parse_grid_tracks(&sig) {
                 out.push((
                     PropertyId::GridTemplateRows,
-                    PropertyValue::GridTemplateRows(tracks),
+                    PropertyValue::GridTemplateRows(list),
+                ));
+            }
+        }
+        "grid-template-areas" => {
+            if let Some(rows) = parse_grid_template_areas(&sig) {
+                out.push((
+                    PropertyId::GridTemplateAreas,
+                    PropertyValue::GridTemplateAreas(rows),
                 ));
             }
         }
@@ -1294,7 +1340,7 @@ pub fn expand_declaration(
             }
         }
         "grid-column-start" | "grid-column-end" | "grid-row-start" | "grid-row-end" => {
-            if let Some(placement) = sig.iter().find_map(|value| parse_grid_placement(value)) {
+            if let Some(placement) = parse_grid_placement_part(&sig) {
                 let (id, value) = match name {
                     "grid-column-start" => (
                         PropertyId::GridColumnStart,
@@ -1314,20 +1360,15 @@ pub fn expand_declaration(
             }
         }
         "grid-column" | "grid-row" => {
-            let mut parts: Vec<Vec<ComponentValue>> = vec![Vec::new()];
-            for value in &sig {
-                if matches!(value, ComponentValue::Delim('/')) {
-                    parts.push(Vec::new());
-                } else if let Some(part) = parts.last_mut() {
-                    part.push((**value).clone());
-                }
-            }
-            let start = parts
-                .first()
-                .and_then(|part| part.iter().find_map(parse_grid_placement));
-            let end = parts
-                .get(1)
-                .and_then(|part| part.iter().find_map(parse_grid_placement));
+            let parts = split_grid_slash_parts(&sig);
+            let start = parts.first().and_then(|part| {
+                let refs: Vec<&ComponentValue> = part.iter().collect();
+                parse_grid_placement_part(&refs)
+            });
+            let end = parts.get(1).and_then(|part| {
+                let refs: Vec<&ComponentValue> = part.iter().collect();
+                parse_grid_placement_part(&refs)
+            });
             if name == "grid-column" {
                 if let Some(start) = start {
                     out.push((
@@ -1344,6 +1385,60 @@ pub fn expand_declaration(
                 }
                 if let Some(end) = end {
                     out.push((PropertyId::GridRowEnd, PropertyValue::GridRowEnd(end)));
+                }
+            }
+        }
+        "grid-area" => {
+            // `grid-area: <row-start> / <col-start> / <row-end> / <col-end>`.
+            // Omitted trailing values repeat earlier ones (a single
+            // value sets all four sides, so `grid-area: header` names
+            // every side with the area, resolved at layout time
+            // against the container's named areas / lines).
+            let parts = split_grid_slash_parts(&sig);
+            let values: Vec<Option<GridPlacement>> = parts
+                .iter()
+                .map(|part| {
+                    let refs: Vec<&ComponentValue> = part.iter().collect();
+                    parse_grid_placement_part(&refs)
+                })
+                .collect();
+            if !values.is_empty() && values.first().is_some_and(Option::is_some) {
+                let row_start = values[0].clone();
+                let col_start = values
+                    .get(1)
+                    .cloned()
+                    .flatten()
+                    .or_else(|| row_start.clone());
+                let row_end = values
+                    .get(2)
+                    .cloned()
+                    .flatten()
+                    .or_else(|| row_start.clone());
+                let col_end = values
+                    .get(3)
+                    .cloned()
+                    .flatten()
+                    .or_else(|| col_start.clone());
+                if let Some(placement) = row_start {
+                    out.push((
+                        PropertyId::GridRowStart,
+                        PropertyValue::GridRowStart(placement),
+                    ));
+                }
+                if let Some(placement) = col_start {
+                    out.push((
+                        PropertyId::GridColumnStart,
+                        PropertyValue::GridColumnStart(placement),
+                    ));
+                }
+                if let Some(placement) = row_end {
+                    out.push((PropertyId::GridRowEnd, PropertyValue::GridRowEnd(placement)));
+                }
+                if let Some(placement) = col_end {
+                    out.push((
+                        PropertyId::GridColumnEnd,
+                        PropertyValue::GridColumnEnd(placement),
+                    ));
                 }
             }
         }
@@ -1387,6 +1482,11 @@ pub fn expand_declaration(
         "transform" => {
             if let Some(transform) = parse_transform(&sig) {
                 out.push((PropertyId::Transform, PropertyValue::Transform(transform)));
+            }
+        }
+        "box-shadow" => {
+            if let Some(shadows) = parse_box_shadow_list(values) {
+                out.push((PropertyId::BoxShadow, PropertyValue::BoxShadow(shadows)));
             }
         }
         "content" => {
@@ -1589,6 +1689,15 @@ fn parse_angle(value: &ComponentValue) -> Option<f32> {
         ComponentValue::Dimension { value, unit } if unit.eq_ignore_ascii_case("deg") => {
             Some(*value as f32)
         }
+        ComponentValue::Dimension { value, unit } if unit.eq_ignore_ascii_case("rad") => {
+            Some(*value as f32 * 180.0 / std::f32::consts::PI)
+        }
+        ComponentValue::Dimension { value, unit } if unit.eq_ignore_ascii_case("grad") => {
+            Some(*value as f32 * 0.9)
+        }
+        ComponentValue::Dimension { value, unit } if unit.eq_ignore_ascii_case("turn") => {
+            Some(*value as f32 * 360.0)
+        }
         ComponentValue::Number(number) => Some(*number as f32),
         _ => None,
     }
@@ -1673,81 +1782,305 @@ fn grid_track_min(track: &GridTrack) -> Length {
     }
 }
 
-fn parse_grid_tracks(values: &[&ComponentValue]) -> Option<Vec<GridTrack>> {
-    let mut tracks = Vec::new();
-    for value in values {
-        match value {
-            ComponentValue::Comma => {}
-            ComponentValue::Function { name, args } if name.eq_ignore_ascii_case("repeat") => {
-                let mut count = 1usize;
-                let mut inner = Vec::new();
-                let mut count_seen = false;
-                let mut auto_repeat: Option<bool> = None;
-                for arg in args {
-                    if matches!(arg, ComponentValue::Comma) {
-                        continue;
-                    }
-                    if !count_seen {
-                        if let ComponentValue::Ident(name) = arg {
-                            if name.eq_ignore_ascii_case("auto-fit") {
-                                auto_repeat = Some(false);
-                                count_seen = true;
-                                continue;
-                            }
-                            if name.eq_ignore_ascii_case("auto-fill") {
-                                auto_repeat = Some(true);
-                                count_seen = true;
-                                continue;
-                            }
-                        }
-                        if let Some(number) = number(arg) {
-                            count = number.clamp(1.0, 100.0) as usize;
-                            count_seen = true;
-                            continue;
-                        }
-                    }
-                    if let Some(track) = parse_grid_track(arg) {
-                        inner.push(track);
-                    }
-                }
-                if inner.is_empty() {
-                    return None;
-                }
-                if let Some(fill) = auto_repeat {
-                    let min = inner.first().map(grid_track_min).unwrap_or(Length::Auto);
-                    tracks.push(GridTrack::AutoRepeat {
-                        fill,
-                        min,
-                        tracks: inner,
-                    });
-                } else {
-                    for _ in 0..count {
-                        tracks.extend(inner.iter().cloned());
-                    }
-                }
-            }
-            _ => tracks.push(parse_grid_track(value)?),
+fn merge_line_names(line: &mut Vec<String>, names: &[String]) {
+    for name in names {
+        if !line.contains(name) {
+            line.push(name.clone());
         }
-    }
-    if tracks.is_empty() {
-        None
-    } else {
-        Some(tracks)
     }
 }
 
-fn parse_grid_placement(value: &ComponentValue) -> Option<GridPlacement> {
-    if ident(value).is_some_and(|name| name.eq_ignore_ascii_case("auto")) {
-        return Some(GridPlacement::Auto);
-    }
-    if let Some(number) = number(value) {
-        return Some(GridPlacement::Line(number as i32));
-    }
-    if let ComponentValue::Function { name, args } = value
-        && name.eq_ignore_ascii_case("span")
+fn parse_grid_tracks(values: &[&ComponentValue]) -> Option<GridTrackList> {
+    // `none` resets the template to no explicit tracks.
+    if values.len() == 1
+        && let ComponentValue::Ident(name) = values[0]
+        && name.eq_ignore_ascii_case("none")
     {
-        let count = args.iter().find_map(number)?.max(1.0) as u32;
-        return Some(GridPlacement::Span(count));
+        return Some(GridTrackList::empty());
+    }
+    let mut tracks: Vec<GridTrack> = Vec::new();
+    let mut line_names: Vec<Vec<String>> = vec![Vec::new()];
+    let mut index = 0usize;
+    while index < values.len() {
+        match values[index] {
+            ComponentValue::Comma | ComponentValue::Whitespace => {
+                index += 1;
+            }
+            ComponentValue::LBracket => {
+                // `[name ...]` — one or more names for the current line.
+                let mut names = Vec::new();
+                let mut cursor = index + 1;
+                let mut closed = false;
+                while cursor < values.len() {
+                    match values[cursor] {
+                        ComponentValue::RBracket => {
+                            closed = true;
+                            break;
+                        }
+                        ComponentValue::Ident(name) => {
+                            names.push(name.to_ascii_lowercase());
+                            cursor += 1;
+                        }
+                        ComponentValue::Whitespace | ComponentValue::Comma => {
+                            cursor += 1;
+                        }
+                        _ => return None,
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+                if let Some(line) = line_names.last_mut() {
+                    merge_line_names(line, &names);
+                }
+                index = cursor + 1;
+            }
+            ComponentValue::RBracket => return None,
+            ComponentValue::Function { name, args } if name.eq_ignore_ascii_case("repeat") => {
+                let sig_args = significant(args);
+                let (count, auto_repeat, rest): (usize, Option<bool>, &[&ComponentValue]) =
+                    match sig_args.first() {
+                        Some(ComponentValue::Ident(keyword))
+                            if keyword.eq_ignore_ascii_case("auto-fill") =>
+                        {
+                            (1, Some(true), &sig_args[1..])
+                        }
+                        Some(ComponentValue::Ident(keyword))
+                            if keyword.eq_ignore_ascii_case("auto-fit") =>
+                        {
+                            (1, Some(false), &sig_args[1..])
+                        }
+                        Some(first) => match number(first) {
+                            Some(n) => (n.clamp(1.0, 100.0) as usize, None, &sig_args[1..]),
+                            None => return None,
+                        },
+                        None => return None,
+                    };
+                let inner = parse_grid_tracks(rest)?;
+                if inner.tracks.is_empty() && inner.line_names.iter().all(Vec::is_empty) {
+                    return None;
+                }
+                if let Some(fill) = auto_repeat {
+                    // Stored as a single track (expanded at layout time);
+                    // only the segment's edge line names survive.
+                    let min = inner
+                        .tracks
+                        .first()
+                        .map(grid_track_min)
+                        .unwrap_or(Length::Auto);
+                    if let Some(line) = line_names.last_mut() {
+                        merge_line_names(line, inner.line_names.first().map_or(&[], Vec::as_slice));
+                    }
+                    tracks.push(GridTrack::AutoRepeat {
+                        fill,
+                        min,
+                        tracks: inner.tracks.clone(),
+                    });
+                    line_names.push(inner.line_names.last().cloned().unwrap_or_default());
+                } else if inner.tracks.is_empty() {
+                    if let Some(line) = line_names.last_mut() {
+                        merge_line_names(line, inner.line_names.first().map_or(&[], Vec::as_slice));
+                    }
+                } else {
+                    for _ in 0..count {
+                        if let Some(line) = line_names.last_mut() {
+                            merge_line_names(
+                                line,
+                                inner.line_names.first().map_or(&[], Vec::as_slice),
+                            );
+                        }
+                        for (track_index, track) in inner.tracks.iter().enumerate() {
+                            tracks.push(track.clone());
+                            line_names.push(
+                                inner
+                                    .line_names
+                                    .get(track_index + 1)
+                                    .cloned()
+                                    .unwrap_or_default(),
+                            );
+                        }
+                    }
+                }
+                index += 1;
+            }
+            value => {
+                tracks.push(parse_grid_track(value)?);
+                line_names.push(Vec::new());
+                index += 1;
+            }
+        }
+    }
+    if tracks.is_empty() && line_names.iter().all(Vec::is_empty) {
+        return None;
+    }
+    Some(GridTrackList::new(tracks, line_names))
+}
+
+fn is_valid_area_name(token: &str) -> bool {
+    let mut chars = token.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' || !first.is_ascii() => {}
+        Some('-') => match chars.next() {
+            Some(second) if second.is_ascii_alphabetic() || second == '_' || !second.is_ascii() => {
+            }
+            _ => return false,
+        },
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii())
+}
+
+/// Parse and validate `grid-template-areas`. Returns `Some(vec![])`
+/// for `none`, and `None` (declaration dropped, as in CSS) when the
+/// rows have different column counts, a cell token is not a valid
+/// area name / null cell, or a named area is not a filled rectangle.
+fn parse_grid_template_areas(values: &[&ComponentValue]) -> Option<Vec<Vec<String>>> {
+    if values.len() == 1
+        && let ComponentValue::Ident(name) = values[0]
+        && name.eq_ignore_ascii_case("none")
+    {
+        return Some(Vec::new());
+    }
+    if values.is_empty() {
+        return None;
+    }
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for value in values {
+        let ComponentValue::StringLiteral(text) = value else {
+            return None;
+        };
+        let mut row = Vec::new();
+        for token in text.split_whitespace() {
+            if token.chars().all(|c| c == '.') {
+                row.push(String::new());
+            } else {
+                let name = token.to_ascii_lowercase();
+                if !is_valid_area_name(&name) {
+                    return None;
+                }
+                row.push(name);
+            }
+        }
+        if row.is_empty() {
+            return None;
+        }
+        rows.push(row);
+    }
+    let columns = rows.first()?.len();
+    if columns == 0 || rows.iter().any(|row| row.len() != columns) {
+        return None;
+    }
+    // Every named area must form a filled rectangle.
+    let mut bounds: HashMap<String, (usize, usize, usize, usize, usize)> = HashMap::new();
+    for (r, row) in rows.iter().enumerate() {
+        for (c, name) in row.iter().enumerate() {
+            if name.is_empty() {
+                continue;
+            }
+            let entry = bounds.entry(name.clone()).or_insert((r, r, c, c, 0));
+            entry.0 = entry.0.min(r);
+            entry.1 = entry.1.max(r);
+            entry.2 = entry.2.min(c);
+            entry.3 = entry.3.max(c);
+            entry.4 += 1;
+        }
+    }
+    for (min_row, max_row, min_col, max_col, count) in bounds.values() {
+        let area = (max_row - min_row + 1) * (max_col - min_col + 1);
+        if area != *count {
+            return None;
+        }
+    }
+    Some(rows)
+}
+
+fn split_grid_slash_parts(sig: &[&ComponentValue]) -> Vec<Vec<ComponentValue>> {
+    let mut parts: Vec<Vec<ComponentValue>> = vec![Vec::new()];
+    for value in sig {
+        if matches!(value, ComponentValue::Delim('/')) {
+            parts.push(Vec::new());
+        } else if let Some(part) = parts.last_mut() {
+            part.push((**value).clone());
+        }
+    }
+    parts
+}
+
+/// Parse one `<grid-placement>` side from its (whitespace-filtered)
+/// tokens: `auto`, a line number, `span <n>`, a line/area name
+/// (`first`, `2 first`, `-1 first`, `-first`), or `span` combined
+/// with a count and/or a name (`span 2`, `span first`,
+/// `span 2 first`). Unknown names still parse as `Named` here and
+/// fall back to automatic placement at layout time.
+fn parse_grid_placement_part(values: &[&ComponentValue]) -> Option<GridPlacement> {
+    let mut span = false;
+    let mut auto = false;
+    let mut negative = false;
+    let mut numbers: Vec<i32> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    for value in values {
+        match value {
+            ComponentValue::Whitespace | ComponentValue::Comma | ComponentValue::Delim('+') => {}
+            ComponentValue::Delim('-') => negative = true,
+            ComponentValue::Number(n) => numbers.push(*n as i32),
+            ComponentValue::Ident(raw) => {
+                let lower = raw.to_ascii_lowercase();
+                if lower == "auto" {
+                    auto = true;
+                } else if lower == "span" {
+                    span = true;
+                } else if lower.len() > 1
+                    && lower.starts_with('-')
+                    && lower[1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || !c.is_ascii())
+                {
+                    negative = true;
+                    names.push(lower[1..].to_string());
+                } else {
+                    names.push(lower);
+                }
+            }
+            ComponentValue::Function { name, args } if name.eq_ignore_ascii_case("span") => {
+                span = true;
+                for arg in significant(args) {
+                    match arg {
+                        ComponentValue::Number(n) => numbers.push(*n as i32),
+                        ComponentValue::Ident(raw) => {
+                            let lower = raw.to_ascii_lowercase();
+                            if lower != "span" && lower != "auto" {
+                                names.push(lower);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if span {
+        let count = numbers.first().copied().unwrap_or(1);
+        let count = if count == 0 { 1 } else { count.abs() };
+        return Some(match names.into_iter().next() {
+            Some(name) => GridPlacement::SpanNamed { name, index: count },
+            None => GridPlacement::Span(count as u32),
+        });
+    }
+    if let Some(name) = names.into_iter().next() {
+        let index = match numbers.first() {
+            Some(n) => *n,
+            None if negative => -1,
+            None => 1,
+        };
+        return Some(GridPlacement::Named { name, index });
+    }
+    if let Some(n) = numbers.first() {
+        return Some(GridPlacement::Line(*n));
+    }
+    if auto {
+        return Some(GridPlacement::Auto);
     }
     None
 }

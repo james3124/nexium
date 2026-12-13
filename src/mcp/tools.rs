@@ -7,12 +7,14 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 use crate::api::service::{
-    ApiError, ApiResult, ApiService, AuthContext, ClickOptions, CreateOptions, EvaluateOptions,
-    HoverOptions, PressOptions, RepoNavigateOptions, RepoOpenOptions, RepoPathOptions,
-    RepoReadOptions, RepoSearchOptions, RepoTreeOptions, ScreenshotOptions, ScrollOptions,
-    SessionOptions, SnapshotOptions, TabsCreateOptions, TabsTargetOptions, TypeOptions,
-    VisionActOptions, VisionAnalyzeOptions, VisionClickOptions, VisionCompareOptions,
-    VisionFindOptions, VisionOptions, VisionTextOptions, WaitOptions,
+    ApiError, ApiResult, ApiService, AuthContext, BookmarkAddOptions, BookmarkListOptions,
+    BookmarkRemoveOptions, ClickOptions, CreateOptions, DownloadAddOptions, DownloadClearOptions,
+    DownloadListOptions, DownloadRemoveOptions, EvaluateOptions, HoverOptions, PressOptions,
+    RepoHistoryOptions, RepoNavigateOptions, RepoOpenOptions, RepoPathOptions, RepoReadOptions,
+    RepoSearchOptions, RepoTreeOptions, ScreenshotOptions, ScrollOptions, SessionOptions,
+    SnapshotOptions, TabsCreateOptions, TabsTargetOptions, TypeOptions, VisionActOptions,
+    VisionAnalyzeOptions, VisionClickOptions, VisionCompareOptions, VisionFindOptions,
+    VisionOptions, VisionTextOptions, WaitOptions,
 };
 
 #[derive(Deserialize)]
@@ -90,6 +92,34 @@ pub async fn call(
             let args: TabsTargetOptions = parse(&arguments)?;
             service.tabs_switch(auth, session, args).await
         }
+        "browser_bookmarks_add" => {
+            let args: BookmarkAddOptions = parse(&arguments)?;
+            service.bookmarks_add(auth, session, args).await
+        }
+        "browser_bookmarks_list" => {
+            let args: BookmarkListOptions = parse(&arguments)?;
+            service.bookmarks_list(auth, session, args).await
+        }
+        "browser_bookmarks_remove" => {
+            let args: BookmarkRemoveOptions = parse(&arguments)?;
+            service.bookmarks_remove(auth, session, args).await
+        }
+        "browser_downloads_add" => {
+            let args: DownloadAddOptions = parse(&arguments)?;
+            service.downloads_add(auth, session, args).await
+        }
+        "browser_downloads_list" => {
+            let args: DownloadListOptions = parse(&arguments)?;
+            service.downloads_list(auth, session, args).await
+        }
+        "browser_downloads_remove" => {
+            let args: DownloadRemoveOptions = parse(&arguments)?;
+            service.downloads_remove(auth, session, args).await
+        }
+        "browser_downloads_clear" => {
+            let args: DownloadClearOptions = parse(&arguments)?;
+            service.downloads_clear(auth, session, args).await
+        }
         "browser_session_save" => {
             let args: SessionOptions = parse(&arguments)?;
             service.session_save(auth, session, args).await
@@ -153,6 +183,10 @@ pub async fn call(
         "repo_search" => {
             let args: RepoSearchOptions = parse(&arguments)?;
             service.repo_search(auth, session, args).await
+        }
+        "repo_history" => {
+            let args: RepoHistoryOptions = parse(&arguments)?;
+            service.repo_history(auth, session, args).await
         }
         "repo_navigate" => {
             let args: RepoNavigateOptions = parse(&arguments)?;
@@ -223,6 +257,31 @@ fn selector_property(properties: &mut Map<String, Value>) {
             "type": "string",
             "description": "CSS selector; overrides coordinates and is scrolled into view."
         }),
+    );
+}
+
+fn ignore_rects_property(properties: &mut Map<String, Value>) {
+    properties.insert(
+        "ignore_rects".to_owned(),
+        json!({
+            "type": "array",
+            "description": "Viewport-space rectangles excluded from the screenshot diff (e.g. a blinking caret or animation). Excluded pixels still count towards the raw ratio but not filtered_ratio or changed_regions.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "width": { "type": "number" },
+                    "height": { "type": "number" },
+                    "scale": { "type": "number", "description": "Ignored for ignore rects; coordinates are CSS pixels." }
+                },
+                "required": ["width", "height"]
+            }
+        }),
+    );
+    properties.insert(
+        "ignore_focused".to_owned(),
+        json!({ "type": "boolean", "description": "Also exclude the focused element's rectangle from the diff (default false)." }),
     );
 }
 
@@ -512,6 +571,121 @@ pub fn tool_definitions() -> Vec<Value> {
     let mut properties = Map::new();
     session_property(&mut properties);
     properties.insert(
+        "url".to_owned(),
+        json!({
+            "type": "string",
+            "description": "Bookmark URL. Required and must not be empty; re-adding an existing URL updates its title/tags and keeps the original created_ms."
+        }),
+    );
+    properties.insert(
+        "title".to_owned(),
+        json!({ "type": "string", "description": "Bookmark title (optional)." }),
+    );
+    properties.insert(
+        "tags".to_owned(),
+        json!({
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Bookmark tags (optional, default empty)."
+        }),
+    );
+    tools.push(required(
+        tool(
+            "browser_bookmarks_add",
+            "Add a bookmark or update the existing bookmark for a URL. Returns {bookmark, bookmarks} with the refreshed list.",
+            properties,
+        ),
+        &["url"],
+    ));
+
+    let mut properties = Map::new();
+    session_property(&mut properties);
+    tools.push(tool(
+        "browser_bookmarks_list",
+        "List the session's bookmarks. Returns {bookmarks}.",
+        properties,
+    ));
+
+    let mut properties = Map::new();
+    session_property(&mut properties);
+    properties.insert(
+        "url".to_owned(),
+        json!({
+            "type": "string",
+            "description": "Bookmark URL to remove. Required and must not be empty."
+        }),
+    );
+    tools.push(required(
+        tool(
+            "browser_bookmarks_remove",
+            "Remove a bookmark by URL. Returns {removed, bookmarks} with the refreshed list.",
+            properties,
+        ),
+        &["url"],
+    ));
+
+    let mut properties = Map::new();
+    session_property(&mut properties);
+    properties.insert(
+        "url".to_owned(),
+        json!({
+            "type": "string",
+            "description": "URL to download. Required and must not be empty; a 2xx response is required."
+        }),
+    );
+    properties.insert(
+        "filename".to_owned(),
+        json!({
+            "type": "string",
+            "description": "Suggested filename (optional; sanitized to a single path component). Defaults to the Content-Disposition filename, then the URL path segment."
+        }),
+    );
+    tools.push(required(
+        tool(
+            "browser_downloads_add",
+            "Download a URL into the session's download queue. Returns {download, downloads} with the refreshed list.",
+            properties,
+        ),
+        &["url"],
+    ));
+
+    let mut properties = Map::new();
+    session_property(&mut properties);
+    tools.push(tool(
+        "browser_downloads_list",
+        "List the session's downloads. Returns {downloads}.",
+        properties,
+    ));
+
+    let mut properties = Map::new();
+    session_property(&mut properties);
+    properties.insert(
+        "id".to_owned(),
+        json!({
+            "type": "string",
+            "description": "Download entry id to remove. Required and must not be empty."
+        }),
+    );
+    tools.push(required(
+        tool(
+            "browser_downloads_remove",
+            "Remove a download by entry id (also deletes its file where present). Returns {removed, downloads} with the refreshed list.",
+            properties,
+        ),
+        &["id"],
+    ));
+
+    let mut properties = Map::new();
+    session_property(&mut properties);
+    tools.push(tool(
+        "browser_downloads_clear",
+        "Clear the session's download queue (and delete recorded files where present). Returns {downloads} (empty).",
+        properties,
+    ));
+
+    let mut properties = Map::new();
+    session_property(&mut properties);
+    properties.insert(
         "name".to_owned(),
         json!({ "type": "string", "description": "Session snapshot name." }),
     );
@@ -700,6 +874,7 @@ pub fn tool_definitions() -> Vec<Value> {
         "min_pixels".to_owned(),
         json!({ "type": "integer", "minimum": 0, "description": "Minimum changed pixels before a region is reported." }),
     );
+    ignore_rects_property(&mut properties);
     properties.insert(
         "locator".to_owned(),
         json!({ "type": "string", "enum": ["heuristic", "default"], "description": "Element locator strategy (default heuristic)." }),
@@ -727,6 +902,7 @@ pub fn tool_definitions() -> Vec<Value> {
         "min_pixels".to_owned(),
         json!({ "type": "integer", "minimum": 0, "description": "Minimum changed pixels before a region is reported." }),
     );
+    ignore_rects_property(&mut properties);
     properties.insert(
         "save_artifacts".to_owned(),
         json!({ "type": "boolean", "description": "Persist both captures as PNG artifacts and return their paths/URLs." }),
@@ -848,6 +1024,28 @@ pub fn tool_definitions() -> Vec<Value> {
             properties,
         ),
         &["query"],
+    ));
+
+    let mut properties = Map::new();
+    session_property(&mut properties);
+    properties.insert(
+        "path".to_owned(),
+        json!({
+            "type": "string",
+            "description": "Only return commits touching this path; omit for the repository-wide history."
+        }),
+    );
+    properties.insert(
+        "limit".to_owned(),
+        json!({
+            "type": "integer", "minimum": 1, "maximum": 100,
+            "description": "Maximum number of commits to return (default 20, hard cap 100)."
+        }),
+    );
+    tools.push(tool(
+        "repo_history",
+        "Return recent commit history for the open repository, newest first, optionally filtered to a path.",
+        properties,
     ));
 
     let mut properties = Map::new();

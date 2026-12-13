@@ -49,13 +49,13 @@ envelope. Directory/file responses carry
 | `repo_read` | `/browser/repo/read` | `path`, `start_line?`, `max_lines?` | `text`, `lines:[{n,text}]`, `total_lines`, `truncated`, `binary`, `language_hint` |
 | `repo_search` | `/browser/repo/search` | `query`, `paths_only?` | Path/name substring matches from the flat tree |
 | `repo_navigate` | `/browser/repo/navigate` | `target`, optional `direction` (`back`/`forward`) | Listing or file for the resolved path |
+| `repo_history` | `/browser/repo/history` | `path?`, `limit?` (1–100, default 20) | Recent commits (`sha`, `message`, `author`, `date`, `url`), newest first |
 
 Each tool accepts the standard `session_id` (REST body or
 `X-Nexium-Session` header); `repo_open` creates the per-session repo state,
 including back/forward history. `repo_search` is a local substring search over
 the bounded tree — it does not call GitHub's code-search API.
 
-`repo_history` is **deferred**: no commit-history tool or endpoint ships.
 Model/vision-based folder detection is an **optional enhancement**; the shipped
 browser backend detects folders from DOM anchors, with
 `vision_find_element`/`vision_click_target` still usable for manual exploration.
@@ -141,7 +141,7 @@ let root = fallback.list(&rf, "").await?;
 
 ## Out of scope
 
-Cloning or writing repositories, commit history (`repo_history`), full GitHub
+Cloning or writing repositories, full GitHub
 code search, syntax highlighting/semantic analysis, and non-GitHub hosts
 (GitLab/Bitbucket). The `RepoBackend` trait makes additional hosts and backends
 straightforward extension points.

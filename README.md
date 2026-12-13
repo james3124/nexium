@@ -41,8 +41,8 @@ crawlers and AI agents:
 | DOM | Arena-backed DOM, attributes and namespaces, selectors (combinators, `:nth-child`, `:not`, `:hover`), HTML serialization |
 | CSS | Cascade/specificity, inheritance, variables, `calc`/`min`/`max`/`clamp`, `@media` with range syntax, `@supports`, `@import`, `@namespace` |
 | Layout | Block/inline flow, margin collapsing, flexbox, basic grid, tables (colspan, rowspan, border-collapse, captions), positioning |
-| Paint | Backgrounds, borders/radius, text rasterization (bundled DejaVu), z-index, SVG shapes/gradients/patterns, Canvas 2D with text |
-| JavaScript | Boa runtime, DOM/events, ES modules with imports and dynamic `import()`, observers, cookies/storage, IndexedDB, Web Workers |
+| Paint | Backgrounds, borders/radius, box shadows, text rasterization (bundled DejaVu), z-index, SVG shapes/gradients/patterns/filters, Canvas 2D with text (working tree) |
+| JavaScript | Boa runtime, DOM/events (incl. `matches`/`closest`, import-map scopes), ES modules with imports and dynamic `import()`, observers, cookies/storage quotas, IndexedDB, Web Workers (working tree) |
 | Networking | HTTP/1.1 + HTTP/2 over Rustls, redirects, cookies (SameSite), disk cache with revalidation, CONNECT/SOCKS5 proxies, `no_proxy`, SSRF checks |
 | Interaction | Hit testing, mouse/keyboard events, `:hover`, Tab focus, form submission, contenteditable, accessibility tree, DOM snapshots |
 | Vision | Layout-grounded text runs and element ranking, description-based find/click, phrase lookup and before/after diffs (REST + MCP) |
@@ -141,7 +141,10 @@ The 19 `browser_*` tools: `browser_create`, `browser_close`,
 `browser_scroll`, `browser_hover`, `browser_screenshot`, `browser_snapshot`,
 `browser_extract`, `browser_wait`, `browser_tabs`, `browser_switch_tab`,
 `browser_session_save`, `browser_session_restore`, `browser_evaluate`,
-`browser_network`, `browser_status`.
+`browser_network`, `browser_status`. Working-tree additions:
+`browser_bookmarks_add/list/remove` and
+`browser_downloads_add/list/remove/clear` (REST: `/browser/bookmarks/*`,
+`/browser/downloads/*`).
 
 Seven `vision_*` tools add layout-grounded automation: `vision_snapshot`,
 `vision_analyze`, `vision_extract_text`, `vision_find_element`,
@@ -166,8 +169,9 @@ selector:
 `action` is `click` (default), `hover` or `scroll_into_view`; tied candidates
 and stale targets return `{ambiguous:true, executed:false}` without acting.
 
-Six `repo_*` tools add repository navigation: `repo_open`, `repo_tree`,
-`repo_list`, `repo_read`, `repo_search` and `repo_navigate`. They accept a
+Seven `repo_*` tools add repository navigation: `repo_open`, `repo_tree`,
+`repo_list`, `repo_read`, `repo_search`, `repo_navigate` and (working tree)
+`repo_history`. They accept a
 GitHub URL or `owner/repo@ref:path` shorthand, keep per-session history, and
 return bounded, line-numbered file reads. The default `github` backend uses the
 REST/raw endpoints (with optional `GITHUB_TOKEN`); `backend: "browser"` reads
@@ -178,7 +182,7 @@ the same repository through the browser UI as a fallback.
  "params":{"name":"repo_open","arguments":{"repo":"owner/repo@main"}}}
 ```
 
-`repo_history` is deferred; vision-based folder detection is optional. Full
+Vision-based folder detection remains optional. Full
 reference: [docs/REPOSITORIES.md](docs/REPOSITORIES.md).
 `vision_snapshot`/`vision_analyze`/`vision_extract_text` accept `ocr_backend`
 (`none` default, `glyph` opt-in for clean painted canvas/`<img>` text) and
@@ -207,7 +211,8 @@ reload,click,type,press,scroll,hover,screenshot,snapshot,extract,evaluate,
 tabs,tabs/create,tabs/close,tabs/switch,session/save,session/restore,network,
 console,dom}`, `POST /browser/vision/{snapshot,analyze,extract-text,
 find-element,click-target,act,compare}`, `POST /browser/repo/{open,tree,list,
-read,search,navigate}`, `/memory` (process RSS/VSZ/threads + system memory),
+read,search,navigate,history}`, `POST /browser/bookmarks/{add,list,remove}`,
+`POST /browser/downloads/{add,list,remove,clear}`, `/memory` (process RSS/VSZ/threads + system memory),
 `/ws`, `/v1/audit`, `/v1/admin/tokens*`. WebDriver and CDP adapters share the
 same engine — see [docs/PROTOCOLS.md](docs/PROTOCOLS.md).
 
@@ -236,7 +241,10 @@ driver binary):
   callFunctionOn with objectIds), `DOM` (full tree, querySelector(All),
   outerHTML, attributes, box model, resolveNode/focus), `Input` (mouse,
   keys, insertText), `Emulation`, plus navigation-triggered `Network`
-  events. Full command matrix: [docs/PROTOCOLS.md](docs/PROTOCOLS.md).
+  events. Working tree: a CDP registry (71 dispatched commands — 41
+  implemented/advertised, 25 stub, 5 unsupported `-32601`) generates
+  `/json/protocol`; cargo verification pending. Full command matrix:
+  [docs/PROTOCOLS.md](docs/PROTOCOLS.md).
 
 ```bash
 # WebDriver
@@ -342,11 +350,14 @@ than hidden:
   [docs/REPOSITORIES.md](docs/REPOSITORIES.md)
 - npm packaging and release workflow: [docs/NPM.md](docs/NPM.md)
 
-Not implemented yet: CSS transitions/animations, floats, subgrid, named grid
-lines/areas, flex column wrapping, rotated transforms, SVG filters, box
-shadows, HTTP/3, and full WPT conformance. `translate`/`scale` transforms,
-grid `auto-fit`/`auto-fill`, `getBoundingClientRect` and `getComputedStyle`
-are supported.
+Not implemented yet: CSS transitions/animations, subgrid, named grid
+lines/areas, advanced SVG gradient transforms, HTTP/3, and full WPT
+conformance. `translate`/`scale` transforms and paint-time `rotate()`
+rasterisation (working tree), box shadows (working tree), floats, flex
+column wrapping, grid `auto-fit`/`auto-fill` (plus column flow), limited SVG
+filters, `getBoundingClientRect` and `getComputedStyle` are supported.
+Web Storage is quota-bounded via `storage_quota_bytes` (default 5 MiB,
+`0` disables; working tree).
 
 ## Development
 
@@ -357,8 +368,10 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-The test suite (308 tests) runs entirely in-process — no external network is
-required. A self-contained rendering demo is available:
+Tests run entirely in-process — no external network is required. The latest
+working-tree batch passed its targeted suites; the parent integrated
+test/clippy/fmt run is still pending, so no current total is claimed here.
+A self-contained rendering demo is available:
 
 ```bash
 cargo run --example render_demo   # writes /tmp/nexium-demo.png

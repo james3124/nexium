@@ -308,6 +308,15 @@ pub struct RepoMetadata {
     pub size_kb: Option<u64>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct RepoCommit {
+    pub sha: String,
+    pub message: String,
+    pub author: Option<String>,
+    pub date: Option<String>,
+    pub url: Option<String>,
+}
+
 #[derive(Debug)]
 pub enum RepoError {
     BadRequest(String),
@@ -384,6 +393,12 @@ pub trait RepoBackend: Send + Sync {
         start_line: Option<usize>,
         max_lines: Option<usize>,
     ) -> Pin<Box<dyn Future<Output = Result<RepoFile, RepoError>> + Send + 'a>>;
+    fn history<'a>(
+        &'a self,
+        rf: &'a RepoRef,
+        path: Option<&'a str>,
+        limit: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<RepoCommit>, RepoError>> + Send + 'a>>;
 }
 
 #[derive(Clone)]
@@ -691,6 +706,77 @@ impl RepoBackend for GitHubApiBackend {
             ))
         })
     }
+
+    fn history<'a>(
+        &'a self,
+        rf: &'a RepoRef,
+        path: Option<&'a str>,
+        limit: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<RepoCommit>, RepoError>> + Send + 'a>> {
+        Box::pin(async move {
+            let limit = limit.clamp(1, 100);
+            let path = match path {
+                Some(path) if !path.is_empty() => Some(validate_path(path)?),
+                _ => None,
+            };
+            let mut url = Url::parse(&format!(
+                "{}/{}/commits",
+                self.api_base(),
+                rf.api_repo_path()
+            ))
+            .map_err(|_| RepoError::upstream("invalid commits URL"))?;
+            {
+                let mut query = url.query_pairs_mut();
+                query.append_pair("per_page", &limit.to_string());
+                if let Some(ref_name) = &rf.rf {
+                    query.append_pair("sha", ref_name);
+                }
+                if let Some(path) = &path {
+                    query.append_pair("path", path);
+                }
+            }
+            let value = self.json(url).await?;
+            let Some(items) = value.as_array() else {
+                return Err(RepoError::upstream("unexpected GitHub commits response"));
+            };
+            let mut commits = Vec::new();
+            for item in items {
+                let Some(sha) = item.get("sha").and_then(Value::as_str) else {
+                    continue;
+                };
+                let commit = item.get("commit");
+                let author_block = commit.and_then(|commit| commit.get("author"));
+                commits.push(RepoCommit {
+                    sha: sha.to_owned(),
+                    message: commit
+                        .and_then(|commit| commit.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    author: author_block
+                        .and_then(|author| author.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            item.get("author")
+                                .and_then(|author| author.get("login"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        }),
+                    date: author_block
+                        .and_then(|author| author.get("date"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    url: item
+                        .get("html_url")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                });
+            }
+            commits.truncate(limit);
+            Ok(commits)
+        })
+    }
 }
 
 /// Shared binary detection, line numbering and truncation for both backends.
@@ -781,6 +867,14 @@ impl BrowserRepoBackend {
 
     fn blob_url(&self, rf: &RepoRef, path: &str) -> String {
         format!("{}/blob/{}/{}", self.root_url(rf), Self::ref_name(rf), path)
+    }
+
+    fn commits_url(&self, rf: &RepoRef, path: Option<&str>) -> String {
+        let root = format!("{}/commits/{}", self.root_url(rf), Self::ref_name(rf));
+        match path {
+            Some(path) if !path.is_empty() => format!("{root}/{path}"),
+            _ => root,
+        }
     }
 
     async fn open(&self, url: &str) -> Result<Page, RepoError> {
@@ -1015,6 +1109,89 @@ impl RepoBackend for BrowserRepoBackend {
                 max_lines,
                 self.config.repo_max_file_bytes,
             ))
+        })
+    }
+
+    fn history<'a>(
+        &'a self,
+        rf: &'a RepoRef,
+        path: Option<&'a str>,
+        limit: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<RepoCommit>, RepoError>> + Send + 'a>> {
+        Box::pin(async move {
+            let limit = limit.clamp(1, 100);
+            let path = match path {
+                Some(path) if !path.is_empty() => Some(validate_path(path)?),
+                _ => None,
+            };
+            let page = self.open(&self.commits_url(rf, path.as_deref())).await?;
+            let mut commits: Vec<RepoCommit> = Vec::new();
+            let mut index_by_sha: HashMap<String, usize> = HashMap::new();
+            for id in page.document.descendants(page.document.document_node()) {
+                let Some(element) = page.document.element(id) else {
+                    continue;
+                };
+                if !element.name.eq_ignore_ascii_case("a") {
+                    continue;
+                }
+                let Some(href) = element.get_attribute("href") else {
+                    continue;
+                };
+                let Some(url) = Url::parse(href).ok().or_else(|| page.url.join(href).ok()) else {
+                    continue;
+                };
+                if url.host_str().is_none() || url.host_str() != page.url.host_str() {
+                    continue;
+                }
+                let Some(segments) = url.path_segments() else {
+                    continue;
+                };
+                let segments: Vec<String> = segments
+                    .filter(|part| !part.is_empty())
+                    .map(percent_decode)
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap_or_default();
+                if segments.len() < 4
+                    || segments[0] != rf.owner
+                    || segments[1] != rf.repo
+                    || segments[2] != "commit"
+                {
+                    continue;
+                }
+                let sha = segments[3].clone();
+                if sha.is_empty() {
+                    continue;
+                }
+                let text = page
+                    .document
+                    .text_content(id)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if let Some(&index) = index_by_sha.get(&sha) {
+                    // A later anchor for the same commit (often just the short
+                    // SHA) must not clobber a real message, but may fill one in.
+                    let existing = &mut commits[index].message;
+                    let existing_is_sha = existing.is_empty()
+                        || existing.as_str() == sha.as_str()
+                        || (sha.starts_with(existing.as_str())
+                            && existing.chars().all(|ch| ch.is_ascii_hexdigit()));
+                    if existing_is_sha && !text.is_empty() && text != sha {
+                        *existing = text;
+                    }
+                    continue;
+                }
+                index_by_sha.insert(sha.clone(), commits.len());
+                commits.push(RepoCommit {
+                    sha,
+                    message: text,
+                    author: None,
+                    date: None,
+                    url: Some(url.to_string()),
+                });
+            }
+            commits.truncate(limit);
+            Ok(commits)
         })
     }
 }

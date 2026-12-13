@@ -655,6 +655,59 @@ pub(crate) fn dispatch_named_event(
     dispatch_event(target, &event, event_type, context);
 }
 
+/// Build a `PopStateEvent` carrying the traversed history entry's state.
+pub(crate) fn make_popstate_event(state: JsValue, context: &mut Context) -> JsResult<JsObject> {
+    let event = make_event("popstate", false, false, context)?;
+    event.set(JsString::from("state"), state, false, context)?;
+    Ok(event)
+}
+
+/// Build a `HashChangeEvent` carrying the previous and new serialized URLs.
+pub(crate) fn make_hashchange_event(
+    old_url: &str,
+    new_url: &str,
+    context: &mut Context,
+) -> JsResult<JsObject> {
+    let event = make_event("hashchange", false, false, context)?;
+    event.set(
+        JsString::from("oldURL"),
+        js_string_value(old_url),
+        false,
+        context,
+    )?;
+    event.set(
+        JsString::from("newURL"),
+        js_string_value(new_url),
+        false,
+        context,
+    )?;
+    Ok(event)
+}
+
+/// Dispatch `popstate` for a same-document history traversal. The History
+/// API lives on `window`, and window listeners resolve to the document node
+/// in this runtime (see `event_target_node`), so dispatching on the
+/// document node reaches `window`/`document`/global listeners alike,
+/// matching the `readystatechange` lifecycle convention. History traversal
+/// is a trusted (browser-generated) event.
+pub(crate) fn dispatch_popstate(state: JsValue, context: &mut Context) {
+    let Ok(event) = make_popstate_event(state, context) else {
+        return;
+    };
+    mark_trusted(&event, context);
+    dispatch_event(document_node(), &event, "popstate", context);
+}
+
+/// Dispatch `hashchange` for a same-document fragment change, on the
+/// document node for the same reason as [`dispatch_popstate`].
+pub(crate) fn dispatch_hashchange(old_url: &str, new_url: &str, context: &mut Context) {
+    let Ok(event) = make_hashchange_event(old_url, new_url, context) else {
+        return;
+    };
+    mark_trusted(&event, context);
+    dispatch_event(document_node(), &event, "hashchange", context);
+}
+
 pub(crate) fn dispatch_event(
     target: NodeId,
     event: &JsObject,

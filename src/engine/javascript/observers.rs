@@ -3,12 +3,17 @@
 //! Records and entries are queued while scripts run and flushed between tasks
 //! by [`flush`], which is already pumped by the host event loop.
 //!
-//! Geometry for the intersection and resize observers is approximated from the
-//! DOM bindings the engine exposes (inline `style` declarations, `width`/
-//! `height` attributes and `window.innerWidth`/`innerHeight`) because the
-//! JavaScript runtime does not see the layout boxes. Elements are treated as
-//! flow-positioned at the origin of the viewport unless `position: absolute`
-//! with `left`/`top` (or margins) is present.
+//! Geometry for the intersection and resize observers prefers the
+//! document-space layout rects and scroll offset published by the host
+//! (`JsState::layout_rects` via `PageSession::publish_layout` /
+//! scroll setters), converting document coordinates to viewport
+//! coordinates by subtracting the scroll. When the host has not published
+//! a rect for a node (e.g. scripts running before the first publish), it
+//! falls back to approximating geometry from the DOM bindings (inline
+//! `style` declarations, `width`/`height` attributes and
+//! `window.innerWidth`/`innerHeight`), treating elements as
+//! flow-positioned at the origin unless `position: absolute` with
+//! `left`/`top` (or margins) is present.
 
 use std::collections::HashMap;
 
@@ -112,6 +117,76 @@ fn format_px(value: f64) -> String {
         format!("{}px", value as i64)
     } else {
         format!("{value}px")
+    }
+}
+
+/// Snapshot of host-published geometry for the observed nodes: document-
+/// space layout rects plus the host scroll offset. Snapshotted before the
+/// observer state is borrowed mutably for a refresh (the state cell is
+/// not reentrant), and scoped to observed nodes so publishing a large
+/// document does not clone the whole rect map per flush.
+#[derive(Clone, Debug, Default)]
+struct PublishedGeometry {
+    rects: HashMap<NodeId, Rect>,
+    scroll_x: f64,
+    scroll_y: f64,
+}
+
+impl PublishedGeometry {
+    fn observed() -> Self {
+        let nodes: Vec<NodeId> = with_state(|state| {
+            let mut nodes = Vec::new();
+            for observer in state.observers.values() {
+                match observer {
+                    ObserverState::Intersection(observer) => {
+                        if let Some(root) = observer.root {
+                            nodes.push(root);
+                        }
+                        nodes.extend(observer.targets.iter().map(|target| target.node));
+                    }
+                    ObserverState::Resize(observer) => {
+                        nodes.extend(observer.targets.iter().map(|target| target.node));
+                    }
+                    ObserverState::Mutation(_) => {}
+                }
+            }
+            nodes
+        })
+        .unwrap_or_default();
+        with_state(|state| {
+            let rects = nodes
+                .iter()
+                .filter_map(|node| {
+                    state.layout_rects.get(&node.index()).map(|rect| {
+                        (
+                            *node,
+                            Rect {
+                                x: rect[0] as f64,
+                                y: rect[1] as f64,
+                                width: rect[2] as f64,
+                                height: rect[3] as f64,
+                            },
+                        )
+                    })
+                })
+                .collect();
+            PublishedGeometry {
+                rects,
+                scroll_x: state.scroll_x,
+                scroll_y: state.scroll_y,
+            }
+        })
+        .unwrap_or_default()
+    }
+
+    /// Convert a document-space rect to viewport coordinates.
+    fn to_viewport(&self, rect: Rect) -> Rect {
+        Rect {
+            x: rect.x - self.scroll_x,
+            y: rect.y - self.scroll_y,
+            width: rect.width,
+            height: rect.height,
+        }
     }
 }
 
@@ -759,10 +834,11 @@ fn refresh_intersection_for(id: u64, context: &mut Context) {
         return;
     };
     let viewport = viewport_size(context);
+    let geometry = PublishedGeometry::observed();
     let document_ref = document.borrow();
     with_state(|state| {
         if let Some(ObserverState::Intersection(observer)) = state.observers.get_mut(&id) {
-            refresh_intersection(observer, &document_ref, viewport);
+            refresh_intersection(observer, &document_ref, viewport, &geometry);
         }
     });
 }
@@ -771,11 +847,12 @@ fn refresh_intersection(
     observer: &mut IntersectionObserver,
     document: &Document,
     viewport: (f64, f64),
+    geometry: &PublishedGeometry,
 ) {
-    let root = root_rect(document, observer, viewport);
+    let root = root_rect(document, observer, viewport, geometry);
     let mut queued = Vec::new();
     for target in &mut observer.targets {
-        let bounding = element_rect(document, target.node, viewport).unwrap_or_default();
+        let bounding = element_rect(document, target.node, viewport, geometry).unwrap_or_default();
         let intersection = intersect(bounding, root);
         let area = bounding.area();
         let ratio = match intersection {
@@ -811,11 +888,15 @@ fn threshold_crossed(thresholds: &[f64], previous: f64, current: f64) -> bool {
         .any(|threshold| (previous < *threshold) != (current < *threshold))
 }
 
-fn root_rect(document: &Document, observer: &IntersectionObserver, viewport: (f64, f64)) -> Rect {
+fn root_rect(
+    document: &Document,
+    observer: &IntersectionObserver,
+    viewport: (f64, f64),
+    geometry: &PublishedGeometry,
+) -> Rect {
     let mut rect = match observer.root {
-        Some(root) => {
-            element_rect(document, root, viewport).unwrap_or_else(|| Rect::viewport(0.0, 0.0))
-        }
+        Some(root) => element_rect(document, root, viewport, geometry)
+            .unwrap_or_else(|| Rect::viewport(0.0, 0.0)),
         None => Rect::viewport(viewport.0, viewport.1),
     };
     rect.x -= observer.root_margin.left;
@@ -1065,18 +1146,28 @@ fn refresh_resize_for(id: u64, context: &mut Context) {
         return;
     };
     let viewport = viewport_size(context);
+    let geometry = PublishedGeometry::observed();
     let document_ref = document.borrow();
     with_state(|state| {
         if let Some(ObserverState::Resize(observer)) = state.observers.get_mut(&id) {
-            refresh_resize(observer, &document_ref, viewport);
+            refresh_resize(observer, &document_ref, viewport, &geometry);
         }
     });
 }
 
-fn refresh_resize(observer: &mut ResizeObserver, document: &Document, viewport: (f64, f64)) {
+fn refresh_resize(
+    observer: &mut ResizeObserver,
+    document: &Document,
+    viewport: (f64, f64),
+    geometry: &PublishedGeometry,
+) {
     let mut queued = Vec::new();
     for target in &mut observer.targets {
-        let rect = element_rect(document, target.node, viewport).unwrap_or_default();
+        // Size comes from `element_rect`, which prefers the published
+        // layout rect, so class-driven size changes are observed once
+        // the host republishes layout after relayout. The entry reports
+        // that rect's size as the content box (see `build_resize_entries`).
+        let rect = element_rect(document, target.node, viewport, geometry).unwrap_or_default();
         let changed = target.initial
             || (rect.width - target.width).abs() > 0.5
             || (rect.height - target.height).abs() > 0.5;
@@ -1196,11 +1287,34 @@ fn default_height(tag: &str) -> f64 {
     }
 }
 
-fn element_rect(document: &Document, node: NodeId, viewport: (f64, f64)) -> Option<Rect> {
+fn element_rect(
+    document: &Document,
+    node: NodeId,
+    viewport: (f64, f64),
+    geometry: &PublishedGeometry,
+) -> Option<Rect> {
     let tag = document.tag_name(node)?;
     if is_hidden(document, node) {
         return None;
     }
+    // Published layout rects are document-space and authoritative: they
+    // carry the real flow position and size (e.g. a second block below a
+    // tall sibling) that the inline-style approximation cannot. Convert
+    // to viewport coordinates with the host scroll offset. This also
+    // covers fixed-position elements, whose published rect was laid out
+    // at scroll 0 and therefore shifts with scroll here — a known
+    // simplification.
+    if let Some(published) = geometry.rects.get(&node) {
+        return Some(geometry.to_viewport(Rect {
+            width: published.width.max(0.0),
+            height: published.height.max(0.0),
+            ..*published
+        }));
+    }
+    // No published rect for this node (host has not published, or the
+    // node has no layout box yet): fall back to the inline-style
+    // approximation below, which is likewise treated as document-space
+    // and converted with the same scroll offset.
     let width = style_value(document, node, "width")
         .and_then(|value| length_value(&value, viewport.0))
         .or_else(|| {
@@ -1235,12 +1349,12 @@ fn element_rect(document: &Document, node: NodeId, viewport: (f64, f64)) -> Opti
     } else {
         offset("margin-top", viewport.1)
     };
-    Some(Rect {
+    Some(geometry.to_viewport(Rect {
         x,
         y,
         width: width.max(0.0),
         height: height.max(0.0),
-    })
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1339,11 +1453,12 @@ fn pump_intersection(context: &mut Context) -> bool {
     }
     if let Some(document) = document_rc() {
         let viewport = viewport_size(context);
+        let geometry = PublishedGeometry::observed();
         let document_ref = document.borrow();
         with_state(|state| {
             for observer in state.observers.values_mut() {
                 if let ObserverState::Intersection(observer) = observer {
-                    refresh_intersection(observer, &document_ref, viewport);
+                    refresh_intersection(observer, &document_ref, viewport, &geometry);
                 }
             }
         });
@@ -1395,11 +1510,12 @@ fn pump_resize(context: &mut Context) -> bool {
     }
     if let Some(document) = document_rc() {
         let viewport = viewport_size(context);
+        let geometry = PublishedGeometry::observed();
         let document_ref = document.borrow();
         with_state(|state| {
             for observer in state.observers.values_mut() {
                 if let ObserverState::Resize(observer) = observer {
-                    refresh_resize(observer, &document_ref, viewport);
+                    refresh_resize(observer, &document_ref, viewport, &geometry);
                 }
             }
         });
