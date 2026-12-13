@@ -161,7 +161,7 @@ pub(crate) fn check_cors_response(
 const CORS_SAFELISTED_HEADERS: &[&str] =
     &["accept", "accept-language", "content-language", "range"];
 
-fn is_simple_method(method: &str) -> bool {
+pub(crate) fn is_simple_method(method: &str) -> bool {
     matches!(
         method.trim().to_ascii_uppercase().as_str(),
         "GET" | "HEAD" | "POST"
@@ -171,7 +171,7 @@ fn is_simple_method(method: &str) -> bool {
 /// Request header names (lower-cased, de-duplicated) that are not
 /// CORS-safelisted and therefore need to be listed in a preflight via
 /// `Access-Control-Request-Headers`. Our own `Origin` header is excluded.
-fn non_safelisted_headers(header_pairs: &[(String, String)]) -> Vec<String> {
+pub(crate) fn non_safelisted_headers(header_pairs: &[(String, String)]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for (name, value) in header_pairs {
         let lower = name.trim().to_ascii_lowercase();
@@ -215,7 +215,7 @@ fn header_list_contains(header: Option<&str>, needle: &str, credentials_include:
 /// usual origin check, `Access-Control-Allow-Methods` covering the actual
 /// method and `Access-Control-Allow-Headers` covering every non-safelisted
 /// request header.
-fn check_preflight_response(
+pub(crate) fn check_preflight_response(
     page_url: &Url,
     request_url: &Url,
     credentials_include: bool,
@@ -319,7 +319,7 @@ pub(crate) fn fetch_response_blocking(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FetchMode {
+pub(crate) enum FetchMode {
     Cors,
     SameOrigin,
     NoCors,

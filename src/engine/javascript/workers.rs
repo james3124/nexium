@@ -583,16 +583,43 @@ struct WorkerResponseData {
     body: String,
 }
 
+/// Opaque (`no-cors`) worker response: same shape the main-thread
+/// `fetch::build_response` produces for opaque responses (status 0, empty
+/// status text/URL/body, no headers) — built locally because that builder
+/// is private to `fetch.rs` and tied to the main-thread response object.
+fn opaque_worker_response() -> WorkerResponseData {
+    WorkerResponseData {
+        status: 0,
+        ok: false,
+        status_text: String::new(),
+        url: String::new(),
+        redirected: false,
+        headers: Vec::new(),
+        body: String::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn worker_http_fetch_sync(
     method: String,
     url: Url,
     header_pairs: Vec<(String, String)>,
     body: Vec<u8>,
     client: Option<Arc<HttpClient>>,
+    page_url: Option<Url>,
+    mode: super::fetch::FetchMode,
+    credentials_include: bool,
 ) -> std::result::Result<WorkerResponseData, String> {
+    use super::fetch::FetchMode;
     if url.scheme() == "data" {
         // Method and body are ignored for `data:` URLs (GET semantics).
+        // Non-http(s) targets skip CORS entirely, as on the main thread
+        // (`is_cross_origin` is false for them); `no-cors` still hides
+        // the result behind an opaque response.
         let text = modules::fetch_module_source(&url, None).map_err(|error| error.to_string())?;
+        if mode == FetchMode::NoCors {
+            return Ok(opaque_worker_response());
+        }
         return Ok(WorkerResponseData {
             status: 200,
             ok: true,
@@ -609,6 +636,57 @@ fn worker_http_fetch_sync(
             url.scheme()
         ));
     }
+    let cross_origin = page_url
+        .as_ref()
+        .is_some_and(|page| super::fetch::is_cross_origin(page, &url));
+    let origin = page_url
+        .as_ref()
+        .and_then(super::fetch::origin_header_value);
+    // CORS preflight for non-simple cross-origin `cors` requests, mirroring
+    // the main-thread gate in `fetch::js_fetch` (helpers reused from
+    // `fetch.rs`, no duplicated preflight logic here).
+    if mode == FetchMode::Cors && cross_origin {
+        let requested_headers = super::fetch::non_safelisted_headers(&header_pairs);
+        if !super::fetch::is_simple_method(&method) || !requested_headers.is_empty() {
+            let mut preflight = Request::new(hyper::Method::OPTIONS, url.clone());
+            if let Some(origin_value) = &origin
+                && let Ok(value) = hyper::header::HeaderValue::from_str(origin_value)
+            {
+                preflight
+                    .headers
+                    .insert(hyper::header::HeaderName::from_static("origin"), value);
+            }
+            if let Ok(value) = hyper::header::HeaderValue::from_str(&method.to_ascii_uppercase()) {
+                preflight.headers.insert(
+                    hyper::header::HeaderName::from_static("access-control-request-method"),
+                    value,
+                );
+            }
+            if !requested_headers.is_empty()
+                && let Ok(value) =
+                    hyper::header::HeaderValue::from_str(&requested_headers.join(", "))
+            {
+                preflight.headers.insert(
+                    hyper::header::HeaderName::from_static("access-control-request-headers"),
+                    value,
+                );
+            }
+            let preflight_response =
+                blocking_worker_fetch(client.clone(), preflight).map_err(|error| {
+                    format!("TypeError: CORS preflight request to `{url}` failed: {error}")
+                })?;
+            if let Some(page) = &page_url {
+                super::fetch::check_preflight_response(
+                    page,
+                    &url,
+                    credentials_include,
+                    &method,
+                    &requested_headers,
+                    &preflight_response,
+                )?;
+            }
+        }
+    }
     let mut request = Request::new(
         hyper::Method::from_bytes(method.as_bytes()).unwrap_or(hyper::Method::GET),
         url.clone(),
@@ -622,7 +700,43 @@ fn worker_http_fetch_sync(
             request.headers.insert(header, header_value);
         }
     }
+    // `Origin` is only sent for http(s) worker scripts (see
+    // `origin_header_value`) and never overrides a caller-supplied one.
+    if let Some(origin_value) = &origin
+        && !request.headers.contains_key(hyper::header::ORIGIN)
+        && let Ok(value) = hyper::header::HeaderValue::from_str(origin_value)
+    {
+        request
+            .headers
+            .insert(hyper::header::HeaderName::from_static("origin"), value);
+    }
     let response = blocking_worker_fetch(client, request)?;
+    match mode {
+        // `no-cors`: hide the actual response behind an opaque one (no
+        // status/URL/headers/body leak), exactly as the main thread does.
+        FetchMode::NoCors => return Ok(opaque_worker_response()),
+        FetchMode::Cors => {
+            if let Some(page) = &page_url {
+                super::fetch::check_cors_response(
+                    page,
+                    &response.url,
+                    credentials_include,
+                    &response,
+                )?;
+            }
+        }
+        FetchMode::SameOrigin => {
+            if page_url
+                .as_ref()
+                .is_some_and(|page| super::fetch::is_cross_origin(page, &response.url))
+            {
+                return Err(format!(
+                    "TypeError: Failed to fetch `{url}`: fetch mode \
+                     \"same-origin\" requires a same-origin URL"
+                ));
+            }
+        }
+    }
     Ok(WorkerResponseData {
         status: response.status.as_u16(),
         ok: response.status.is_success(),
@@ -645,11 +759,35 @@ fn worker_http_fetch_sync(
 
 /// Fetch a classic script for `importScripts`, requiring a successful HTTP
 /// status (unlike `fetch::fetch_text_sync`, which ignores the status).
+///
+/// CORS choice (documented divergence from a bare "classic scripts are
+/// exempt" reading): a cross-origin `importScripts` fetch into a worker
+/// must pass the same non-credentialed ACAO check as a cross-origin
+/// `fetch()` — classic `importScripts` requires same-origin or CORS-enabled
+/// scripts (module workers already reject `importScripts` outright, see
+/// [`js_worker_import_scripts`]). Same-origin and `data:` scripts are
+/// unchanged. The worker origin is the script origin (`WORKER_SCRIPT_URL`),
+/// sent as `Origin` unless the caller supplied one.
 fn fetch_worker_script_sync(url: &Url) -> std::result::Result<String, String> {
     match url.scheme() {
         "data" => modules::fetch_module_source(url, None).map_err(|error| error.to_string()),
         "http" | "https" => {
-            let response = blocking_worker_fetch(worker_client(), Request::get(url.clone()))?;
+            let page_url = worker_script_url();
+            let mut request = Request::get(url.clone());
+            if let Some(origin_value) = page_url
+                .as_ref()
+                .and_then(super::fetch::origin_header_value)
+                && !request.headers.contains_key(hyper::header::ORIGIN)
+                && let Ok(value) = hyper::header::HeaderValue::from_str(&origin_value)
+            {
+                request
+                    .headers
+                    .insert(hyper::header::HeaderName::from_static("origin"), value);
+            }
+            let response = blocking_worker_fetch(worker_client(), request)?;
+            if let Some(page) = &page_url {
+                super::fetch::check_cors_response(page, &response.url, false, &response)?;
+            }
             if !response.status.is_success() {
                 return Err(format!(
                     "failed to load script `{url}`: HTTP {}",
@@ -723,13 +861,21 @@ fn worker_rejected_promise(message: &str, context: &mut Context) -> JsResult<JsV
 /// main-thread implementation) and the promise resolves with a
 /// Response-shaped object (`ok`/`status`/`statusText`/`url`/`redirected`/
 /// `headers.get`/`text()`/`json()`). Network failures reject the promise;
-/// HTTP error statuses resolve with `ok == false`.
+/// HTTP error statuses resolve with `ok == false`. The main-thread CORS/
+/// mode/credentials gate applies with the worker script origin as the
+/// request origin (see the origin note in the body); `no-cors` yields an
+/// opaque response.
 fn js_worker_fetch(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let mut input = string_arg(args, 0, context);
     let mut method = "GET".to_owned();
     let mut body: Vec<u8> = Vec::new();
     let mut header_pairs: Vec<(String, String)> = Vec::new();
     let mut aborted = false;
+    // `fetch` init members, mirroring the main thread (`fetch::js_fetch`):
+    // a `Request` object's own values are the fallback, init-object values
+    // override them, defaults are `cors` / `same-origin`.
+    let mut mode_text = "cors".to_owned();
+    let mut credentials_text = "same-origin".to_owned();
 
     if let Some(object) = args.first().and_then(JsValue::as_object) {
         let is_request = object
@@ -763,6 +909,16 @@ fn js_worker_fetch(_this: &JsValue, args: &[JsValue], context: &mut Context) -> 
                     .and_then(|value| value.as_boolean())
                     .unwrap_or(false);
             }
+            if let Ok(value) = object.get(JsString::from("mode"), context)
+                && let Some(value) = value.as_string()
+            {
+                mode_text = value.to_std_string_escaped();
+            }
+            if let Ok(value) = object.get(JsString::from("credentials"), context)
+                && let Some(value) = value.as_string()
+            {
+                credentials_text = value.to_std_string_escaped();
+            }
         }
     }
 
@@ -792,6 +948,16 @@ fn js_worker_fetch(_this: &JsValue, args: &[JsValue], context: &mut Context) -> 
                 .and_then(|value| value.as_boolean())
                 .unwrap_or(false);
         }
+        if let Ok(value) = options.get(JsString::from("mode"), context)
+            && let Some(value) = value.as_string()
+        {
+            mode_text = value.to_std_string_escaped();
+        }
+        if let Ok(value) = options.get(JsString::from("credentials"), context)
+            && let Some(value) = value.as_string()
+        {
+            credentials_text = value.to_std_string_escaped();
+        }
     }
 
     if aborted {
@@ -803,10 +969,59 @@ fn js_worker_fetch(_this: &JsValue, args: &[JsValue], context: &mut Context) -> 
     let Some(url) = resolve_against_worker(&input) else {
         return worker_rejected_promise(&format!("invalid fetch URL: {input}"), context);
     };
+    // Worker origin choice: a dedicated worker's origin is the origin of
+    // its script URL (the worker settings object's origin; workers here are
+    // same-origin with the page by construction of the spawn paths). Using
+    // `WORKER_SCRIPT_URL` as the "page URL" for the `fetch.rs` CORS helpers
+    // therefore mirrors the main-thread gate: `Origin: <worker origin>` is
+    // sent for http(s) scripts and cross-origin is judged against it. A
+    // `data:` worker script has an opaque origin — the helpers return
+    // `None`/not-cross-origin there, so gates are skipped like offline
+    // main-thread pages.
+    let page_url = worker_script_url();
+    let mode = match mode_text.trim().to_ascii_lowercase().as_str() {
+        "cors" => super::fetch::FetchMode::Cors,
+        "same-origin" => super::fetch::FetchMode::SameOrigin,
+        "no-cors" => super::fetch::FetchMode::NoCors,
+        other => {
+            return worker_rejected_promise(
+                &format!(
+                    "TypeError: fetch mode `{other}` is not supported \
+                     (expected \"cors\", \"same-origin\" or \"no-cors\")"
+                ),
+                context,
+            );
+        }
+    };
+    // Only `credentials: "include"` changes the CORS check, as on the
+    // main thread; `omit`/`same-origin`/unknown use the plain check.
+    let credentials_include = credentials_text.trim().eq_ignore_ascii_case("include");
+    let cross_origin = page_url
+        .as_ref()
+        .is_some_and(|page| super::fetch::is_cross_origin(page, &url));
+    // `same-origin` mode is a purely local gate: reject without dispatching.
+    if mode == super::fetch::FetchMode::SameOrigin && cross_origin {
+        return worker_rejected_promise(
+            &format!(
+                "TypeError: Failed to fetch `{url}`: fetch mode \
+                 \"same-origin\" requires a same-origin URL"
+            ),
+            context,
+        );
+    }
     let client = worker_client();
     let promise = JsPromise::new(
         move |resolvers, context| {
-            match worker_http_fetch_sync(method, url, header_pairs, body, client) {
+            match worker_http_fetch_sync(
+                method,
+                url,
+                header_pairs,
+                body,
+                client,
+                page_url,
+                mode,
+                credentials_include,
+            ) {
                 Ok(data) => match build_worker_response(&data, context) {
                     Ok(response_object) => {
                         let _ = resolvers.resolve.call(
