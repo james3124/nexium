@@ -1457,7 +1457,8 @@ impl<'a> Painter<'a> {
         if content.width <= 0.0 || content.height <= 0.0 {
             return;
         }
-        let view_box = self.doc()
+        let view_box = self
+            .doc()
             .get_attribute(node, "viewBox")
             .and_then(parse_view_box);
         let transform = match view_box {
@@ -1507,7 +1508,8 @@ impl<'a> Painter<'a> {
         if let Some(stroke) = self.doc().get_attribute(node, "stroke") {
             style.stroke = svg_paint(stroke);
         }
-        if let Some(width) = self.doc()
+        if let Some(width) = self
+            .doc()
             .get_attribute(node, "stroke-width")
             .and_then(|value| value.parse::<f32>().ok())
         {
@@ -1523,19 +1525,22 @@ impl<'a> Painter<'a> {
         // While building a clip mask only shape geometry matters: paint
         // opacity properties of clip shapes must not attenuate the mask.
         if !self.svg_mask_mode {
-            if let Some(opacity) = self.doc()
+            if let Some(opacity) = self
+                .doc()
                 .get_attribute(node, "opacity")
                 .and_then(|value| value.parse::<f32>().ok())
             {
                 style.opacity *= opacity.clamp(0.0, 1.0);
             }
-            if let Some(opacity) = self.doc()
+            if let Some(opacity) = self
+                .doc()
                 .get_attribute(node, "fill-opacity")
                 .and_then(|value| value.parse::<f32>().ok())
             {
                 style.fill_opacity *= opacity.clamp(0.0, 1.0);
             }
-            if let Some(opacity) = self.doc()
+            if let Some(opacity) = self
+                .doc()
                 .get_attribute(node, "stroke-opacity")
                 .and_then(|value| value.parse::<f32>().ok())
             {
@@ -1581,7 +1586,8 @@ impl<'a> Painter<'a> {
         bounds: Rect,
         transform: SvgTransform,
     ) -> Option<ResolvedPaint> {
-        let user_space = self.doc()
+        let user_space = self
+            .doc()
             .get_attribute(node, "patternUnits")
             .map(|value| value.trim().eq_ignore_ascii_case("userSpaceOnUse"))
             .unwrap_or(false);
@@ -1640,11 +1646,9 @@ impl<'a> Painter<'a> {
                     f: bounds.y,
                 };
                 bbox.inverse().and_then(|bbox_inverse| {
-                    pattern_transform
-                        .inverse()
-                        .map(|pattern_inverse| {
-                            bbox.combine(&pattern_inverse).combine(&bbox_inverse)
-                        })
+                    pattern_transform.inverse().map(|pattern_inverse| {
+                        bbox.combine(&pattern_inverse).combine(&bbox_inverse)
+                    })
                 })
             };
             (px, py, pw, ph, sample_transform)
@@ -1657,7 +1661,8 @@ impl<'a> Painter<'a> {
             let Some(tag) = self.doc().tag_name(child) else {
                 continue;
             };
-            let color = self.doc()
+            let color = self
+                .doc()
                 .get_attribute(child, "fill")
                 .and_then(svg_color)
                 .unwrap_or(Color::BLACK);
@@ -1724,7 +1729,8 @@ impl<'a> Painter<'a> {
         }
         let node = self.doc().get_element_by_id(id)?;
         let tag = self.doc().tag_name(node)?;
-        let user_space = self.doc()
+        let user_space = self
+            .doc()
             .get_attribute(node, "gradientUnits")
             .map(|value| value.trim().eq_ignore_ascii_case("userSpaceOnUse"))
             .unwrap_or(false);
@@ -1758,12 +1764,8 @@ impl<'a> Painter<'a> {
             Some(transform.combine(&gradient_transform))
         } else {
             transform.inverse().and_then(|inverse| {
-                let user_bounds = inverse.transformed_bounds(
-                    bounds.x,
-                    bounds.y,
-                    bounds.width,
-                    bounds.height,
-                );
+                let user_bounds =
+                    inverse.transformed_bounds(bounds.x, bounds.y, bounds.width, bounds.height);
                 if user_bounds.width <= 0.0 || user_bounds.height <= 0.0 {
                     return None;
                 }
@@ -1870,7 +1872,8 @@ impl<'a> Painter<'a> {
             if self.doc().tag_name(child) != Some("stop") {
                 continue;
             }
-            let offset = self.doc()
+            let offset = self
+                .doc()
                 .get_attribute(child, "offset")
                 .map(|value| {
                     let value = value.trim();
@@ -1882,11 +1885,13 @@ impl<'a> Painter<'a> {
                 })
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0);
-            let mut color = self.doc()
+            let mut color = self
+                .doc()
                 .get_attribute(child, "stop-color")
                 .and_then(svg_color)
                 .unwrap_or(Color::BLACK);
-            if let Some(opacity) = self.doc()
+            if let Some(opacity) = self
+                .doc()
                 .get_attribute(child, "stop-opacity")
                 .and_then(|value| value.parse::<f32>().ok())
             {
@@ -2012,16 +2017,14 @@ impl<'a> Painter<'a> {
             "use" => self.paint_svg_use(node, transform, style, opacity, depth),
             "image" => self.paint_svg_image(node, transform, style, opacity),
             "rect" => {
-                let x = svg_number_pct(self.doc(), node, "x", self.svg_viewport_width())
-                    .unwrap_or(0.0);
+                let x =
+                    svg_number_pct(self.doc(), node, "x", self.svg_viewport_width()).unwrap_or(0.0);
                 let y = svg_number_pct(self.doc(), node, "y", self.svg_viewport_height())
                     .unwrap_or(0.0);
-                let width =
-                    svg_number_pct(self.doc(), node, "width", self.svg_viewport_width())
-                        .unwrap_or(0.0);
-                let height =
-                    svg_number_pct(self.doc(), node, "height", self.svg_viewport_height())
-                        .unwrap_or(0.0);
+                let width = svg_number_pct(self.doc(), node, "width", self.svg_viewport_width())
+                    .unwrap_or(0.0);
+                let height = svg_number_pct(self.doc(), node, "height", self.svg_viewport_height())
+                    .unwrap_or(0.0);
                 if !(width > 0.0 && height > 0.0) {
                     return;
                 }
@@ -2118,16 +2121,10 @@ impl<'a> Painter<'a> {
                     .unwrap_or(0.0);
                 // `<circle r>` percentages use the normalised diagonal.
                 let rx = if tag == "circle" {
-                    svg_number_pct(
-                        self.doc(),
-                        node,
-                        "r",
-                        self.svg_viewport_diagonal(),
-                    )
-                    .unwrap_or(0.0)
-                } else {
-                    svg_number_pct(self.doc(), node, "rx", self.svg_viewport_width())
+                    svg_number_pct(self.doc(), node, "r", self.svg_viewport_diagonal())
                         .unwrap_or(0.0)
+                } else {
+                    svg_number_pct(self.doc(), node, "rx", self.svg_viewport_width()).unwrap_or(0.0)
                 };
                 let ry = if tag == "circle" {
                     rx
@@ -2233,7 +2230,8 @@ impl<'a> Painter<'a> {
                 }
             }
             "polyline" | "polygon" => {
-                let points = self.doc()
+                let points = self
+                    .doc()
                     .get_attribute(node, "points")
                     .map(parse_svg_points)
                     .unwrap_or_default()
@@ -2268,7 +2266,8 @@ impl<'a> Painter<'a> {
                 }
             }
             "path" => {
-                let subpaths = self.doc()
+                let subpaths = self
+                    .doc()
                     .get_attribute(node, "d")
                     .map(parse_svg_path)
                     .unwrap_or_default()
@@ -2333,7 +2332,8 @@ impl<'a> Painter<'a> {
                             * transform.sy();
                         let text = self.doc().text_content(node);
                         let width = self.fonts.text_width(&text, &text_style);
-                        let x = match self.doc()
+                        let x = match self
+                            .doc()
                             .get_attribute(node, "text-anchor")
                             .unwrap_or("start")
                         {
@@ -2441,11 +2441,13 @@ impl<'a> Painter<'a> {
     ) -> RgbaImage {
         let width = self.canvas.width();
         let height = self.canvas.height();
-        let clip_own_transform = self.doc()
+        let clip_own_transform = self
+            .doc()
             .get_attribute(clip_node, "transform")
             .map(parse_svg_transform)
             .unwrap_or_else(|| SvgTransform::identity(0.0, 0.0));
-        let object_units = self.doc()
+        let object_units = self
+            .doc()
             .get_attribute(clip_node, "clipPathUnits")
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("objectBoundingBox"));
         let clip_base = if object_units {
@@ -2651,10 +2653,12 @@ impl<'a> Painter<'a> {
             height,
         );
         let alpha_mask = svg_mask_is_alpha(self.doc(), mask_node, referencing_node);
-        let content_object_units = self.doc()
+        let content_object_units = self
+            .doc()
             .get_attribute(mask_node, "maskContentUnits")
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("objectBoundingBox"));
-        let own_transform = self.doc()
+        let own_transform = self
+            .doc()
             .get_attribute(mask_node, "transform")
             .map(parse_svg_transform)
             .unwrap_or_else(|| SvgTransform::identity(0.0, 0.0));
@@ -2733,16 +2737,19 @@ impl<'a> Painter<'a> {
                 continue;
             };
             let tag = tag_raw.to_ascii_lowercase();
-            let result_name = self.doc()
+            let result_name = self
+                .doc()
                 .get_attribute(child, "result")
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty());
-            let in_name = self.doc()
+            let in_name = self
+                .doc()
                 .get_attribute(child, "in")
                 .map(|value| value.trim().to_owned());
             let output: RgbaImage = match tag.as_str() {
                 "feflood" => {
-                    let color_text = self.doc()
+                    let color_text = self
+                        .doc()
                         .get_attribute(child, "flood-color")
                         .map(str::to_owned)
                         .or_else(|| svg_style_property(self.doc(), child, "flood-color"));
@@ -2750,7 +2757,8 @@ impl<'a> Painter<'a> {
                         .as_deref()
                         .and_then(svg_color)
                         .unwrap_or(Color::BLACK);
-                    let opacity_text = self.doc()
+                    let opacity_text = self
+                        .doc()
                         .get_attribute(child, "flood-opacity")
                         .map(str::to_owned)
                         .or_else(|| svg_style_property(self.doc(), child, "flood-opacity"));
@@ -2783,7 +2791,8 @@ impl<'a> Painter<'a> {
                         &results,
                         &empty,
                     );
-                    let std_deviation = self.doc()
+                    let std_deviation = self
+                        .doc()
                         .get_attribute(child, "stdDeviation")
                         .map(svg_number_list)
                         .unwrap_or_default();
@@ -2812,7 +2821,8 @@ impl<'a> Painter<'a> {
                 }
                 "fecomposite" => {
                     let in_name_inner = in_name.clone();
-                    let in2_name = self.doc()
+                    let in2_name = self
+                        .doc()
                         .get_attribute(child, "in2")
                         .map(|value| value.trim().to_owned());
                     let source_image = svg_filter_input(
@@ -2831,7 +2841,8 @@ impl<'a> Painter<'a> {
                         &results,
                         &empty,
                     );
-                    let operator = self.doc()
+                    let operator = self
+                        .doc()
                         .get_attribute(child, "operator")
                         .map(|value| value.trim().to_ascii_lowercase())
                         .unwrap_or_else(|| "over".to_owned());
@@ -2847,14 +2858,16 @@ impl<'a> Painter<'a> {
                     let mut merged = RgbaImage::new(width, height);
                     let mut any = false;
                     for merge_node in self.doc().children(child).to_vec() {
-                        let is_node = self.doc()
+                        let is_node = self
+                            .doc()
                             .tag_name(merge_node)
                             .is_some_and(|value| value.eq_ignore_ascii_case("feMergeNode"));
                         if !is_node {
                             continue;
                         }
                         any = true;
-                        let node_in = self.doc()
+                        let node_in = self
+                            .doc()
                             .get_attribute(merge_node, "in")
                             .map(|value| value.trim().to_owned());
                         let input = svg_filter_input(
@@ -2944,12 +2957,10 @@ impl<'a> Painter<'a> {
         }
         let x = svg_number_pct(self.doc(), node, "x", self.svg_viewport_width()).unwrap_or(0.0);
         let y = svg_number_pct(self.doc(), node, "y", self.svg_viewport_height()).unwrap_or(0.0);
-        let use_width =
-            svg_number_pct(self.doc(), node, "width", self.svg_viewport_width())
-                .filter(|value| *value > 0.0);
-        let use_height =
-            svg_number_pct(self.doc(), node, "height", self.svg_viewport_height())
-                .filter(|value| *value > 0.0);
+        let use_width = svg_number_pct(self.doc(), node, "width", self.svg_viewport_width())
+            .filter(|value| *value > 0.0);
+        let use_height = svg_number_pct(self.doc(), node, "height", self.svg_viewport_height())
+            .filter(|value| *value > 0.0);
         if let Some(id) = href.strip_prefix('#') {
             let id = id.trim();
             if id.is_empty() {
@@ -2959,38 +2970,23 @@ impl<'a> Painter<'a> {
                 return;
             };
             self.paint_svg_use_target(
-                target,
-                transform,
-                x,
-                y,
-                use_width,
-                use_height,
-                style,
-                opacity,
-                depth,
+                target, transform, x, y, use_width, use_height, style, opacity, depth,
             );
             return;
         }
         let Some((index, fragment)) = self.external_document_index(&href) else {
             return;
         };
-        let Some(target) =
-            external_svg_target(&self.external_documents[index].document, fragment.as_deref())
-        else {
+        let Some(target) = external_svg_target(
+            &self.external_documents[index].document,
+            fragment.as_deref(),
+        ) else {
             return;
         };
         let previous = self.active_external.get();
         self.active_external.set(Some(index));
         self.paint_svg_use_target(
-            target,
-            transform,
-            x,
-            y,
-            use_width,
-            use_height,
-            style,
-            opacity,
-            depth,
+            target, transform, x, y, use_width, use_height, style, opacity, depth,
         );
         self.active_external.set(previous);
     }
@@ -3016,7 +3012,8 @@ impl<'a> Painter<'a> {
         let use_transform = transform.combine(&SvgTransform::translation(x, y));
         let target_tag = self.doc().tag_name(target).unwrap_or("").to_owned();
         if target_tag == "svg" || target_tag == "symbol" {
-            let view_box = self.doc()
+            let view_box = self
+                .doc()
                 .get_attribute(target, "viewBox")
                 .and_then(parse_view_box);
             let positive = |name: &str, base: f32| {
@@ -3334,7 +3331,8 @@ impl<'a> Painter<'a> {
         if text.is_empty() {
             return;
         }
-        let user_x = svg_number_pct(self.doc(), node, "x", self.svg_viewport_width()).unwrap_or(0.0);
+        let user_x =
+            svg_number_pct(self.doc(), node, "x", self.svg_viewport_width()).unwrap_or(0.0);
         let user_y =
             svg_number_pct(self.doc(), node, "y", self.svg_viewport_height()).unwrap_or(0.0);
         let (origin_x, origin_y) = transform.map(user_x, user_y);
@@ -3372,7 +3370,8 @@ impl<'a> Painter<'a> {
         if !(width_user > 0.0) {
             return;
         }
-        let start_x_user = match self.doc()
+        let start_x_user = match self
+            .doc()
             .get_attribute(node, "text-anchor")
             .unwrap_or("start")
         {
