@@ -134,9 +134,9 @@ async fn read_response(
 /// Flatten `/json/protocol` domains into `Domain.command` strings.
 fn advertised_methods(protocol: &Value) -> HashSet<String> {
     let mut methods = HashSet::new();
-    for domain in protocol["domains"].as_array().unwrap() {
-        let domain = domain["domain"].as_str().unwrap();
-        for command in domain["commands"].as_array().unwrap() {
+    for entry in protocol["domains"].as_array().unwrap() {
+        let domain = entry["domain"].as_str().unwrap();
+        for command in entry["commands"].as_array().unwrap() {
             let name = command["name"].as_str().unwrap();
             assert!(
                 methods.insert(format!("{domain}.{name}")),
